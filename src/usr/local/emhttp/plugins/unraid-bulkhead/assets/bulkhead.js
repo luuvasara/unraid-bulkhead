@@ -187,11 +187,57 @@
         }
       });
     });
+    /* Web GUI request limits: a preset fills the two numbers, a changed number makes the preset Custom, Off greys them */
+    var wlSel = el('bh-cfg-WEBGUI_LIMITS'), wlS = el('bh-cfg-WEBGUI_STREAMS'), wlW = el('bh-cfg-WEBGUI_WORKERS'), wlTimers = [], wlGen = 0;
+    function wlOpt() { return wlSel.options[wlSel.selectedIndex]; }
+    function wlSync(fill) {
+      var o = wlOpt(), off = wlSel.value === 'off';
+      if (fill && o && o.getAttribute('data-streams')) { wlS.value = o.getAttribute('data-streams'); wlW.value = o.getAttribute('data-workers'); }
+      if (fill && off) { wlS.value = wlS.getAttribute('placeholder'); wlW.value = wlW.getAttribute('placeholder'); }
+      wlS.disabled = off; wlW.disabled = off;
+      Array.prototype.forEach.call(document.querySelectorAll('#bh-settings .bh-presets tr[data-preset]'), function (tr) {
+        if (tr.getAttribute('data-preset') === wlSel.value) tr.className = 'bh-preset-on'; else tr.removeAttribute('class');
+      });
+    }
+    if (wlSel && wlS && wlW) {
+      wlSel.addEventListener('change', function () {
+        if (wlSel.getAttribute('data-was') === 'off' && wlSel.value !== 'off') {
+          var ok = window.confirm('Web GUI request limits: Bulkhead will change Unraid\'s web server settings (in RAM) and reload nginx, and php-fpm too when the worker number differs from Unraid\'s. A reload of php-fpm makes web GUI requests under way at that moment fail once. Off puts Unraid\'s own values back. Turn it on?');
+          if (!ok) wlSel.value = 'off';
+        }
+        wlSync(true);
+      });
+      [wlS, wlW].forEach(function (f) {
+        f.addEventListener('input', function () {
+          var o = wlOpt();
+          if (wlSel.value === 'off' || wlSel.value === 'custom' || !o) return;
+          if (wlS.value !== o.getAttribute('data-streams') || wlW.value !== o.getAttribute('data-workers')) { wlSel.value = 'custom'; wlSync(false); }
+        });
+      });
+      wlSync(false);
+    }
+    /* the daemon applies the limits a moment after the save: ask what holds, a few times, until it has an outcome */
+    function wlPoll() {
+      wlTimers.forEach(function (t) { clearTimeout(t); }); wlTimers = [];
+      var now = el('bh-wl-now'), settled = false, gen = ++wlGen;
+      if (!now) return;
+      now.textContent = 'Now: being applied...';
+      [3000, 7000, 12000, 20000, 30000].forEach(function (ms) {
+        wlTimers.push(setTimeout(function () {
+          if (settled) return;
+          /* a request can fail while php-fpm reloads: the next one asks again */
+          $.post(AJAX, { action: 'limitsState' }, function (d) { if (gen === wlGen && d && d.ok && !settled) { now.textContent = 'Now: ' + d.text; settled = !!d.settled; } });
+        }, ms));
+      });
+    }
     el('bh-settings-save').addEventListener('click', function () {
       var cfg = {};
       Array.prototype.forEach.call(fields, function (f) { cfg[f.getAttribute('data-key')] = f.value; });
       post({ action: 'saveConfig', config: JSON.stringify(cfg) }, el('bh-settings-note'), function (d) {
-        if (d.ok) Array.prototype.forEach.call(fields, function (f) { if (f.getAttribute('data-mode')) f.setAttribute('data-was', f.value); });
+        if (!d.ok) return;
+        Array.prototype.forEach.call(fields, function (f) { if (f.getAttribute('data-mode')) f.setAttribute('data-was', f.value); });
+        if (wlSel && d.preset) { wlSel.value = d.preset; wlSel.setAttribute('data-was', d.preset); wlSync(false); }
+        if (d.limits) wlPoll();
       });
     });
   }

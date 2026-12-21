@@ -18,6 +18,10 @@ mkproc() {   # root pid comm rss_pages oom_score adj cgroup [argv, "|" between e
   ln -sfn "${11:-mnt:[1]}" "$d/ns/mnt"
 }
 P=$W/proc; mkdir -p "$P"
+# The killer never picks its own pid. Started under a pid that is also one of the fake ones, it would skip that fake
+# process, and a check would fail by chance (seen 2026-12-21, when the suite had started enough processes for the
+# container's pids to reach 901-910). A subshell knows its pid before exec, and exec keeps it: try again with the next.
+oomd() { local rc=99; while [ $rc = 99 ]; do ( [ -e "$P/$BASHPID" ] && exit 99; exec "$B" "$@" ); rc=$?; done; return $rc; }
 printf 'MemTotal: 4194304 kB\nMemAvailable: 102400 kB\nShmem: 2048 kB\n' >"$P/meminfo"
 ID=$(printf 'a%.0s' $(seq 64))
 mkproc "$P" 1 init 100 0 0 / "" 0 0 "mnt:[1]" /sbin/init
@@ -33,7 +37,7 @@ mkproc "$P" 710 rsync 700000 990 0 / rsync 700 0 "mnt:[1]" /usr/bin/rsync
 IDENTS='/sbin/init;/usr/sbin/sshd;/usr/local/bin/node|0=node /usr/local/unraid-api/dist/main.js;/usr/local/bin/node|1=/usr/local/unraid-api/dist/main.js'
 TREE='/bin/bash|1=/usr/local/sbin/mover;/bin/bash|0=mover|1=/usr/local/emhttp/plugins/ca.mover.tuning/age_mover;/usr/bin/php|1=/usr/local/emhttp/plugins/ca.mover.tuning/mover.php;/usr/libexec/unraid/move'
 S=$W/state; mkdir -p "$S"
-run() { "$B" --mode observe --proc-root "$P" --state-dir "$S" --sustain 0 --once --protect-cgroup /machine --protect-ident "$IDENTS" --protect-tree "$TREE" "$@"; }
+run() { oomd --mode observe --proc-root "$P" --state-dir "$S" --sustain 0 --once --protect-cgroup /machine --protect-ident "$IDENTS" --protect-tree "$TREE" "$@"; }
 run; rc=$?
 ok '[ $rc = 0 ]' "observe --once exits 0 (rc=$rc)"
 L=$(tail -n 1 "$S/kills.csv" 2>&1)
@@ -45,7 +49,7 @@ ok 'grep -q "^mode=observe" "$S/oomd.status" && grep -q "^would_kills=1" "$S/oom
 ok '[ -d "$P/200" ]' 'observe kills nothing (the fake proc stays)'
 # control: without --protect-tree the mover's child is the victim
 S2=$W/state2; mkdir -p "$S2"
-"$B" --mode observe --proc-root "$P" --state-dir "$S2" --sustain 0 --once --protect-cgroup /machine --protect-ident "$IDENTS" >/dev/null 2>&1
+oomd --mode observe --proc-root "$P" --state-dir "$S2" --sustain 0 --once --protect-cgroup /machine --protect-ident "$IDENTS" >/dev/null 2>&1
 L2=$(tail -n 1 "$S2/kills.csv" 2>&1)
 ok '[[ $L2 == *,would-kill,710,rsync,* ]]' "control: without --protect-tree the mover's rsync child would be chosen: $L2"
 # hostile look-alikes, one at a time with the highest oom_score: each must be the victim
@@ -81,7 +85,7 @@ ln -sfn /usr/sbin/sshd "$P/100/exe"
 mv "$P/1/ns/mnt" "$P/1/ns/mnt.x"
 ok '[ "$(pick)" = 100 ]' "without pid 1's mount namespace the strict identities match nothing (host sshd, oom_score 999, is chosen)"
 mv "$P/1/ns/mnt.x" "$P/1/ns/mnt"
-"$B" --mode observe --proc-root "$P" --state-dir "$W/bad" --once --protect-ident 'relative|0=x' >/dev/null 2>&1; rc=$?
+oomd --mode observe --proc-root "$P" --state-dir "$W/bad" --once --protect-ident 'relative|0=x' >/dev/null 2>&1; rc=$?
 ok '[ $rc = 2 ]' "a malformed identity is refused (rc=$rc)"
 rm -rf "$P/700" "$P/710"
 # worker pools (13h): a php-fpm master (ppid 1) with 10 workers of ~150 MiB private memory each, under
@@ -91,7 +95,7 @@ for i in $(seq 901 910); do mkproc "$P" "$i" php-fpm 40000 700 0 / "php-fpm: poo
 POOL='/usr/sbin/php-fpm|ppid=1;/usr/sbin/nginx|ppid=1'
 I13H="$IDENTS;/usr/sbin/php-fpm|ppid=1;/usr/sbin/nginx|ppid=1"
 I13G="$IDENTS;/usr/sbin/php-fpm;/usr/sbin/nginx"   # 13g: the program alone, so every worker was protected
-pv() { local s=$W/pv; rm -rf "$s"; mkdir -p "$s"; "$B" --mode observe --proc-root "$P" --state-dir "$s" --sustain 0 --once --protect-cgroup /machine "$@" >/dev/null 2>&1; tail -n 1 "$s/kills.csv" 2>&1 | cut -d, -f2-4,6-7; }
+pv() { local s=$W/pv; rm -rf "$s"; mkdir -p "$s"; oomd --mode observe --proc-root "$P" --state-dir "$s" --sustain 0 --once --protect-cgroup /machine "$@" >/dev/null 2>&1; tail -n 1 "$s/kills.csv" 2>&1 | cut -d, -f2-4,6-7; }
 L=$(pv --protect-ident "$I13G")
 ok '[[ $L == would-kill,200,hog,* ]]' "control (13g identities): the workers are protected, the container bystander is chosen: $L"
 L=$(pv --protect-ident "$I13H")
@@ -129,10 +133,10 @@ L=$(pv --protect-ident "$I13H" --pool-ident "$POOL")
 ok '[[ $L == would-kill,200,hog,* ]]' "the php-fpm master itself (ppid 1) stays protected when it is the largest: $L"
 L=$(pv --protect-ident "$IDENTS" --pool-ident "$POOL")
 ok '[[ $L == would-kill,900,php-fpm,* ]]' "control: without its protect identity the master (pool master, no workers) is the victim: $L"
-"$B" --mode observe --proc-root "$P" --state-dir "$W/bad" --once --protect-ident '/usr/sbin/php-fpm|ppid=2' >/dev/null 2>&1; rc=$?
+oomd --mode observe --proc-root "$P" --state-dir "$W/bad" --once --protect-ident '/usr/sbin/php-fpm|ppid=2' >/dev/null 2>&1; rc=$?
 ok '[ $rc = 2 ]' "only ppid=1 is a parent condition; ppid=2 is refused, not read as an argv entry (rc=$rc)"
 rm -rf "${P:?}/900"
-"$B" --mode observe --proc-root "$P" --state-dir "$W/bad" --once --pool-ident '/usr/sbin/php-fpm|ppid=x' >/dev/null 2>&1; rc=$?
+oomd --mode observe --proc-root "$P" --state-dir "$W/bad" --once --pool-ident '/usr/sbin/php-fpm|ppid=x' >/dev/null 2>&1; rc=$?
 ok '[ $rc = 2 ]' "a malformed pool identity is refused (rc=$rc)"
 # every candidate small -> no-victim
 rm -rf "$P/200" "$S"; mkdir -p "$S"
@@ -149,9 +153,9 @@ printf 'MemTotal: 4194304 kB\nMemAvailable: 102400 kB\nShmem: 0 kB\n' >"$P/memin
 mkdir -p "$P/spl/kstat/zfs"; printf 'name type data\nc_min 4 104857600\nsize 4 1073741824\n' >"$P/spl/kstat/zfs/arcstats"
 rm -rf "$S"; mkdir -p "$S"; run
 ok '[ ! -e "$S/kills.csv" ] && grep -q "^ARC_reclaimable_kB=946176$" "$S/oomd.status"' 'reclaimable ARC lifts available above the threshold'
-"$B" --mode enforce --proc-root "$P" --state-dir "$S" --once >/dev/null 2>&1; rc=$?
+oomd --mode enforce --proc-root "$P" --state-dir "$S" --once >/dev/null 2>&1; rc=$?
 ok '[ $rc = 2 ]' "enforce with --proc-root is refused (rc=$rc)"
-"$B" --proc-root "$P" --once >/dev/null 2>&1; rc=$?
+oomd --proc-root "$P" --once >/dev/null 2>&1; rc=$?
 ok '[ $rc = 2 ]' "no --mode is refused (rc=$rc)"
 "$B" --mode observe --min-pct 0 >/dev/null 2>&1; rc=$?
 ok '[ $rc = 2 ]' "out-of-range value is refused (rc=$rc)"

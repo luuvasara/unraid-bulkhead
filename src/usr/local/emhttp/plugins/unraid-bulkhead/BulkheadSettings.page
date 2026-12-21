@@ -20,6 +20,20 @@ $biggestPlugin = $plugins ? array_reduce($plugins, fn($c, $p) => $c === null || 
 $thrNow = $total > 0 ? min((int)($total * (int)$cfg['OOM_MIN_PCT'] / 100), (int)$cfg['OOM_MIN_MB'] * BH_MiB) : 0;
 $obs = fn($s) => $s >= 86400 ? sprintf('%.1f days', $s / 86400) : sprintf('%.1f h', $s / 3600);
 $modeHint = 'Off: does nothing (and puts back what enforce set). Observe: works out what it would do and shows it on the Status and Caps tabs, changes nothing. Enforce: does it.';
+/* the web GUI request limits: the presets with their reasons, and what the worker samples say now */
+$wlPre = bh_wl_presets();
+$wlLive = bh_wl_live();
+[, $wlNow] = bh_wl_summary($cfg);
+$wlOwn = bh_wl_state()['own'] ?? null;
+$wlPeak = $wlLive['peak'] !== null ? 'most PHP workers seen ' . $wlLive['peak'] . ($wlLive['peak'] > 0 ? ' on ' . date('Y-m-d H:i:s', $wlLive['peak_t']) : '') . ' (counted every ' . BH_WEBGUI_EVERY . ' s since ' . date('Y-m-d H:i:s', $wlLive['since']) . ')' : 'no worker count yet (the Bulkhead daemon counts them while it runs)';
+$wlMem = $wlLive['pss_max'] !== null
+  ? 'about ' . bh_fmt1($wlLive['pss_max']) . ' per worker at most (the largest one measured on this server' . ($wlLive['pss_avg'] !== null ? ', average now ' . bh_fmt1($wlLive['pss_avg']) : '') . '), so ' . (int)$cfg['WEBGUI_WORKERS'] . ' workers are about ' . bh_fmt((int)$cfg['WEBGUI_WORKERS'] * $wlLive['pss_max']) . ' when all run at once, and each 10 more about ' . bh_fmt(10 * $wlLive['pss_max'])
+  : 'memory per worker not measured yet on this server (measured once a minute while workers run; see the Status tab)';
+$wlTable = '<table class="bh-table bh-presets"><caption class="bh-sr">Presets of the Web GUI request limits: HTTP/2 stream limit, PHP workers, who each is for, and why</caption><thead><tr><th scope="col">Preset</th><th scope="col" class="bh-num">Streams</th><th scope="col" class="bh-num">Workers</th><th scope="col">For</th><th scope="col">Why these numbers</th></tr></thead><tbody>';
+foreach ($wlPre as $wlK => $wlP) {
+  $wlTable .= '<tr' . ($wlK === $cfg['WEBGUI_LIMITS'] ? ' class="bh-preset-on"' : '') . ' data-preset="' . bh_h($wlK) . '"><th scope="row">' . bh_h($wlP[0]) . '</th><td class="bh-num">' . bh_h($wlP[1] ?? ($wlK === 'off' ? '128' : '8-128')) . '</td><td class="bh-num">' . bh_h($wlP[2] ?? ($wlK === 'off' ? '50' : '20-200')) . '</td><td>' . bh_h($wlP[3]) . '</td><td>' . bh_h($wlP[4]) . '</td></tr>';
+}
+$wlTable .= '</tbody></table>';
 /* [key, label, hint (what it does, why, ex.), now (what Bulkhead sees and recommends), tooltip (source)] */
 $rows = [
   ['h', 'Docker'],
@@ -45,6 +59,14 @@ $rows = [
     'Now: ' . count($pr['procs'] ?? []) . ' processes, ' . bh_fmt($pr['rss'] ?? 0) . ' RSS.', 'Creates /sys/fs/cgroup/bulkhead-protected; writes /proc/<pid>/oom_score_adj'],
   ['PROTECT_RESERVE', 'Reserve', 'Memory the kernel keeps for the protected set (memory.min and memory.low). At most 10% of RAM: too much protected memory makes the kernel kill elsewhere sooner. ex. 512M: SSH and the GUI need about 100 to 300 MiB.',
     'Now: the protected set uses ' . bh_fmt($pr['rss'] ?? 0) . '; recommended ' . bh_fmt_cfg(min(max(512 * BH_MiB, bh_round_up((int)(($pr['rss'] ?? 0) * 1.25), 128 * BH_MiB)), max(128 * BH_MiB, intdiv(intdiv($total, 10), 64 * BH_MiB) * 64 * BH_MiB))) . ' (that plus a quarter, at least 512M, at most 10% of RAM).', '/sys/fs/cgroup/bulkhead-protected/memory.min'],
+  ['h', 'Web GUI request limits'],
+  ['WEBGUI_LIMITS', 'Web GUI request limits', 'Makes the burst of a page reload smaller. Reloading a page such as the Dashboard sends a few hundred requests on one browser connection, each needs a PHP worker for a moment, and Unraid lets 50 run at once: the system log then says "server reached max_children setting (50)". A stream limit makes the browser send them in smaller groups. ex. One browser, when that log line appears after a reload. Off (the default) leaves Unraid\'s files alone. Any other choice writes one line to /etc/nginx/nginx.conf and, only when the worker number differs from Unraid\'s, one value to /etc/php-fpm.d/www.conf; each is tested first (nginx -t, php-fpm -t), a failed test or reload puts the file back as it was, and the service is reloaded through Unraid\'s own script. Both files live in RAM: Bulkhead applies the numbers again after every boot, and Off, stopping or removing the plugin takes its change out again.',
+    'Now: ' . $wlNow, 'Settings file bulkhead.cfg; state in /var/lib/unraid-bulkhead/webgui-limits.json'],
+  ['raw', '<p class="bh-hint">Rule behind the presets: PHP workers needed are about the stream limit times the browsers open at once, plus about 6 (idle workers, the page\'s own polling, a second connection). Measured with one browser: a peak of 22 workers at a limit of 16, 33 at 32, and 50 (all of them) with no limit. Page load times on a local network stayed the same. Now on this server: ' . bh_h($wlPeak) . '.</p>' . $wlTable],
+  ['WEBGUI_STREAMS', 'HTTP/2 stream limit', 'How many requests a browser may have under way at once on one connection (nginx: http2_max_concurrent_streams). All tabs of one browser share one connection. 8 to 128; Unraid sets none, so nginx\'s default of 128 holds. ex. 32 for one browser, 16 for two or three: about 50 divided by the browsers open at once. The HTTP/2 standard recommends 100 or more (RFC 9113, section 6.5.2): a lower limit needs more round trips per page, which can show on a slow remote link. It has an effect only when the GUI is reached over https, because only then HTTP/2 is used. Filled in by the preset; a change here makes the preset Custom.',
+    '', 'One line after "http {" in /etc/nginx/nginx.conf'],
+  ['WEBGUI_WORKERS', 'PHP workers', 'How many PHP workers the web GUI may run at once (php-fpm: pm.max_children). 20 to 200; Unraid\'s value is 50. ex. 50 (unchanged) for most servers, 30 when RAM is short, 80 when several clients poll the GUI. More workers cost memory, and a burst grows into the room it gets: with 100 allowed, ten reloads in a row used 87. A change of this number reloads php-fpm, and a web GUI request under way at that moment fails once (the page shows an error or a gap; reload it). Filled in by the preset; a change here makes the preset Custom.',
+    'Now: ' . $wlMem . '.' . ($wlOwn !== null ? " Unraid's own value on this server: $wlOwn." : ''), 'pm.max_children in /etc/php-fpm.d/www.conf'],
   ['h', 'Early OOM killer'],
   ['OOM_MODE', 'Early OOM killer mode', "Watches available memory twice a second. When it stays under the threshold for the sustain time, it ends the process with the highest oom_score outside the protected set, before the kernel's own OOM killer would act (which often comes only after minutes of a frozen server). ex. observe for the first days, then enforce. $modeHint",
     'Now: ' . (isset($os['available_kB']) ? 'available ' . bh_fmt((int)$os['available_kB'] * 1024) . ', threshold ' . bh_fmt((int)$os['threshold_kB'] * 1024) . '.' : 'no status (the killer is off or not running).'), 'bulkhead-oomd; status in /var/lib/unraid-bulkhead/oomd.status'],
@@ -63,9 +85,18 @@ $rows = [
   ['FLASH_INTERVAL', 'Copy to flash every (minutes)', 'The history is copied to the flash drive as one file, only when it changed. ex. 60: 24 writes a day at most, so the flash drive does not wear; also at stop, and soon after a kill.', '', '/boot/config/plugins/unraid-bulkhead/diag/'],
   ['RECOMMEND_FACTOR', 'Suggestion factor', 'Suggested caps are the observed peak times this. ex. 1.5: room for growth and for a job that has not run yet.', '', 'Caps tab'],
 ];
-$ctl = function (string $k) use ($cfg): string {
+$ctl = function (string $k) use ($cfg, $wlPre): string {
   $t = bh_schema()[$k][1];
   $v = $cfg[$k];
+  if ($k === 'WEBGUI_LIMITS') {
+    $h = '<select id="bh-cfg-' . $k . '" data-key="' . $k . '" data-was="' . bh_h($v) . '">';
+    foreach ($wlPre as $o => $p) $h .= '<option value="' . bh_h($o) . '"' . ($p[1] !== null ? ' data-streams="' . $p[1] . '" data-workers="' . $p[2] . '"' : '') . ($o === $v ? ' selected' : '') . '>' . bh_h($p[0] . ($p[1] !== null ? " ($p[1] streams, $p[2] workers)" : ($o === 'off' ? " (Unraid's own values)" : ' (your own numbers)'))) . '</option>';
+    return $h . '</select>';
+  }
+  if ($k === 'WEBGUI_STREAMS' || $k === 'WEBGUI_WORKERS') {
+    [, $lo, $hi] = explode(':', $t);
+    return '<input type="number" inputmode="numeric" step="1" min="' . $lo . '" max="' . $hi . '" id="bh-cfg-' . $k . '" data-key="' . $k . '" value="' . bh_h($v) . '" placeholder="' . bh_h(bh_schema()[$k][0]) . '"' . ($cfg['WEBGUI_LIMITS'] === 'off' ? ' disabled' : '') . '>';
+  }
   if ($t === 'mode' || $t === 'yesno') {
     $opts = $t === 'mode' ? BH_MODES : ['yes', 'no'];
     $h = '<select id="bh-cfg-' . $k . '" data-key="' . $k . '"' . ($t === 'mode' ? ' data-mode="1" data-was="' . bh_h($v) . '"' : '') . '>';
@@ -84,9 +115,11 @@ $ctl = function (string $k) use ($cfg): string {
   <table class="bh-settings">
 <?php foreach ($rows as $r): if ($r[0] === 'h'): ?>
     <tr><th colspan="2" class="bh-h"><?=bh_h($r[1])?></th></tr>
+<?php elseif ($r[0] === 'raw'): /* built above from fixed text and escaped values */ ?>
+    <tr><td></td><td><?=$r[1]?></td></tr>
 <?php else: ?>
     <tr><td><label for="bh-cfg-<?=$r[0]?>" title="<?=bh_h($r[4] . ' (default ' . (bh_schema()[$r[0]][0] === '' ? 'empty' : bh_schema()[$r[0]][0]) . ')')?>"><?=bh_h($r[1])?>:</label></td><td><?=$ctl($r[0])?></td></tr>
-    <tr><td></td><td class="bh-hint"><?=bh_h($r[2])?><?php if ($r[3] !== ''): ?><br><span class="bh-now"><?=bh_h($r[3])?></span><?php endif; ?></td></tr>
+    <tr><td></td><td class="bh-hint"><?=bh_h($r[2])?><?php if ($r[3] !== ''): ?><br><span class="bh-now"<?=$r[0] === 'WEBGUI_LIMITS' ? ' id="bh-wl-now" role="status"' : ''?>><?=bh_h($r[3])?></span><?php endif; ?></td></tr>
 <?php endif; endforeach; ?>
     <tr><td></td><td><button type="button" class="bh-btn" id="bh-settings-save">Apply</button></td></tr>
   </table>

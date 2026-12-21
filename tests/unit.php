@@ -789,5 +789,152 @@ $t0 = microtime(true);
 for ($i = 0; $i < 3; $i++) bh_exec_timed(['/bin/sh', '-c', 'trap "" TERM; sleep 2'], 0.1);
 ok(microtime(true) - $t0 < 1.5, sprintf('three programs past their limit cost the caller %.1f s, not their run time', microtime(true) - $t0));
 ok(bh_exec_timed(['/bin/echo', 'x'], 1.0) === "x\n", 'control: a program that finishes gives its output');
+
+/* ---- Web GUI request limits: the two files, the tests before a reload, putting back ---- */
+ok(bh_validate('WEBGUI_LIMITS', 'household') === 'household' && bh_validate('WEBGUI_LIMITS', 'fast') === null && bh_schema()['WEBGUI_LIMITS'][0] === 'off', 'limits: the preset is one of a fixed list, default off');
+ok(bh_validate('WEBGUI_STREAMS', '8') === '8' && bh_validate('WEBGUI_STREAMS', '7') === null && bh_validate('WEBGUI_STREAMS', '129') === null && bh_validate('WEBGUI_STREAMS', '16;') === null, 'limits: stream limit 8 to 128, digits only');
+ok(bh_validate('WEBGUI_WORKERS', '20') === '20' && bh_validate('WEBGUI_WORKERS', '19') === null && bh_validate('WEBGUI_WORKERS', '201') === null, 'limits: PHP workers 20 to 200');
+ok(bh_validate_why('WEBGUI_STREAMS') === 'a whole number from 8 to 128' && bh_validate_why('WEBGUI_WORKERS') === 'a whole number from 20 to 200' && bh_validate_why('PLUGIN_PATTERNS') === '', 'limits: a refused value comes with what it must be');
+$wc = fn(string $p, int $s = 128, int $w = 50) => ['WEBGUI_LIMITS' => $p, 'WEBGUI_STREAMS' => (string)$s, 'WEBGUI_WORKERS' => (string)$w] + bh_config()[0];
+ok(bh_wl_want($wc('off', 16, 30)) === null && bh_wl_want($wc('one-browser')) === [32, 50] && bh_wl_want($wc('small-server', 99, 99)) === [16, 30] && bh_wl_want($wc('custom', 24, 60)) === [24, 60], 'limits: off asks for nothing, a preset for its own numbers, custom for the fields');
+ok(bh_wl_normalise($wc('household', 16, 50))['WEBGUI_LIMITS'] === 'household' && bh_wl_normalise($wc('household', 20, 50))['WEBGUI_LIMITS'] === 'custom' && bh_wl_normalise($wc('off', 20, 50))['WEBGUI_LIMITS'] === 'off', 'limits: a preset with edited numbers is saved as custom');
+foreach (bh_wl_presets() as $k => $p) if ($p[1] !== null && (bh_validate('WEBGUI_STREAMS', (string)$p[1]) === null || bh_validate('WEBGUI_WORKERS', (string)$p[2]) === null)) ok(false, "limits: preset $k is inside the allowed ranges");
+$NG = "# Unraid\nuser  root;\nevents {\n    worker_connections  1024;\n}\nhttp {\n    server_tokens off;\n    auth_request /auth-request.php;\n    root /usr/local/emhttp;\n\n    include /etc/nginx/conf.d/servers.conf;\n}\n";
+$FP = "[www]\nlisten = /var/run/php-fpm.sock          \n;   pm.max_children - the maximum number of children\npm = ondemand\npm.max_children = 50\npm.max_requests = 500\n";
+$wlReset = function () use ($R, $NG, $FP) {
+  put('/etc/nginx/nginx.conf', $NG); put('/etc/php-fpm.d/www.conf', $FP);
+  put('/etc/nginx/conf.d/servers.conf', "server {\n    listen 127.0.0.1:443 ssl; # lo\n    http2 on;\n}\n");
+  foreach (['nginx-t-fails', 'nginx-t-fails-all', 'nginx-reload-dead', 'fpm-t-fails', 'fpm-reload-dead', 'calls.log'] as $f) @unlink("$R/$f");
+  @unlink(bh_state('webgui-limits.json'));
+  put('/var/run/nginx.pid', "300\n"); put('/var/run/php-fpm.pid', "400\n");
+};
+$stub = function (string $rel, string $body) use ($R) { put($rel, "#!/bin/bash\necho \"\$(basename \"\$0\") \$*\" >>\"\$BH_ROOT/calls.log\"\n$body"); chmod("$R$rel", 0755); };
+$newproc = 'newproc() { n=$(cat "$BH_ROOT/next-pid" 2>/dev/null || echo 4000); echo $((n + 1)) >"$BH_ROOT/next-pid"; mkdir -p "$BH_ROOT/proc/$n"; f=$(printf "0 %.0s" $(seq 38)); echo "$n ($1) S $2 $f" >"$BH_ROOT/proc/$n/stat"; ln -s "$3" "$BH_ROOT/proc/$n/exe"; echo "$n"; }' . "\n";
+/* as the real one: relative includes are read from the folder of the file it is given (Unraid's servers.conf includes fastcgi_params) */
+put('/etc/nginx/fastcgi_params', "\n");
+$stub('/usr/sbin/nginx', 'if [ "$1" = -t ] && [ "$2" = -c ]; then [ -e "$(dirname "$3")/fastcgi_params" ] || { echo "nginx: [emerg] open() \"$(dirname "$3")/fastcgi_params\" failed (2: No such file or directory) in /etc/nginx/conf.d/servers.conf:26" >&2; exit 1; }; if [ -e "$BH_ROOT/nginx-t-fails-all" ] || { [ -e "$BH_ROOT/nginx-t-fails" ] && grep -q http2_max_concurrent_streams "$3"; }; then echo "nginx: [warn] a warning first" >&2; echo "nginx: [emerg] refused in $3:7" >&2; echo "nginx: configuration file $3 test failed" >&2; exit 1; fi; echo "nginx: configuration file $3 test is successful" >&2; exit 0; fi; exit 2' . "\n");
+$stub('/etc/rc.d/rc.nginx', $newproc . '[ "$1" = reload ] || exit 1; [ -e "$BH_ROOT/nginx-reload-dead" ] && { echo "Invalid configuration, Nginx server daemon not reloaded"; exit 0; }; newproc nginx 300 /usr/sbin/nginx >/dev/null; ( sleep 3 ) & exit 0' . "\n");
+$stub('/usr/sbin/php-fpm', 'if [ "$1" = -t ]; then [ -e "$BH_ROOT/fpm-t-fails" ] && { echo "ERROR: [pool www] pm.max_children must be a positive value" >&2; echo "ERROR: FPM initialization failed" >&2; exit 78; }; exit 0; fi; exit 2' . "\n");
+$stub('/etc/rc.d/rc.php-fpm', $newproc . '[ "$1" = reload ] || exit 1; [ -e "$BH_ROOT/fpm-reload-dead" ] && exit 0; newproc php-fpm 1 /usr/sbin/php-fpm >"$BH_ROOT/var/run/php-fpm.pid"; exit 0' . "\n");
+$calls = fn() => array_values(array_filter(explode("\n", (string)@file_get_contents("$R/calls.log"))));
+$nconf = fn() => (string)file_get_contents("$R/etc/nginx/nginx.conf");
+$fconf = fn() => (string)file_get_contents("$R/etc/php-fpm.d/www.conf");
+bh_wl_confirm_s(0.6);
+$wlReset(); $W = 1800000000;
+/* the output file, not a pipe: a helper that keeps the output open does not hold the caller */
+$t0 = microtime(true);
+[$rc, $out] = bh_exec_rc(['/bin/sh', '-c', '( sleep 4 ) & echo out; echo err >&2; exit 3'], 5.0);
+ok($rc === 3 && strpos($out, 'out') !== false && strpos($out, 'err') !== false && microtime(true) - $t0 < 2.0, 'exec: exit code and both outputs, without waiting for a helper left in the background');
+$t0 = microtime(true);
+[$rc] = bh_exec_rc(['/bin/sh', '-c', 'sleep 5'], 0.3);
+ok($rc === null && microtime(true) - $t0 < 1.5, 'exec: a command past its time limit gives no exit code and is not waited for');
+ok(bh_wl_errline("nginx: [warn] w\nnginx: [emerg] bad \x07thing\nnginx: test failed\n") === 'nginx: [emerg] bad ?thing' && bh_wl_errline('') === 'no output', 'the error line of a command is picked and made plain text');
+/* off */
+$st = bh_wl_apply($wc('off'), $W, true);
+ok($st['status'] === 'off' && $nconf() === $NG && $fconf() === $FP && !is_file(bh_state('webgui-limits.json')) && $calls() === [], 'limits off: neither file is touched, nothing is run, no state is written');
+ok(bh_wl_summary($wc('off'))[0] === 'off' && bh_wl_summary($wc('household'))[2] === false, 'limits: the summary says off, and "not applied yet" for a choice the daemon has not dealt with');
+/* one browser: only the stream limit */
+chmod("$R/etc/nginx/nginx.conf", 0640);
+$st = bh_wl_apply($wc('one-browser'), $W, true);
+$line = "    http2_max_concurrent_streams 32; # Bulkhead: Web GUI request limits\n";
+ok($st['status'] === 'applied' && $nconf() === str_replace("http {\n", "http {\n$line", $NG) && $fconf() === $FP, 'one browser: one marked line right after "http {", www.conf untouched');
+ok((fileperms("$R/etc/nginx/nginx.conf") & 0777) === 0640 && glob("$R/etc/nginx/*.tmp.*") === [], 'the file keeps its mode, and no temporary file stays in /etc/nginx');
+ok(count($calls()) === 2 && strpos($calls()[0], 'nginx -t -c ') === 0 && substr($calls()[0], -strlen('/etc/nginx/nginx.conf.bulkhead-test')) === '/etc/nginx/nginx.conf.bulkhead-test' && !file_exists("$R/etc/nginx/nginx.conf.bulkhead-test") && $calls()[1] === 'rc.nginx reload', 'one browser: the candidate, beside nginx.conf so that relative includes resolve, is tested (nginx -t) before the file is written and removed after, then rc.nginx reload; php-fpm is not touched: ' . implode(' | ', $calls()));
+ok($st['nginx']['state'] === 'applied' && $st['nginx']['value'] === 32 && $st['nginx']['orig_md5'] === md5($NG) && $st['fpm']['state'] === 'stock' && strpos($st['nginx']['msg'], 'new worker process') !== false, 'one browser: the state names the value, the md5 of the file before, and the new worker as proof of the reload');
+[$lvl, $txt, $settled] = bh_wl_summary($wc('one-browser'), $W + 1);
+ok($lvl === 'ok' && $settled && strpos($txt, 'HTTP/2 stream limit 32') !== false && strpos($txt, "Unraid's own 50 kept") !== false && strpos($txt, 'not served over HTTP/2') === false, "summary: $txt");
+$st2 = bh_wl_apply($wc('one-browser'), $W + 30);
+ok(count($calls()) === 2 && $st2 == $st, 'the next scan finds everything in place: nothing is run, the state is not rewritten');
+/* many clients: both */
+$st = bh_wl_apply($wc('many-clients'), $W + 60, true);
+ok($st['status'] === 'applied' && substr_count($nconf(), 'http2_max_concurrent_streams') === 1 && strpos($nconf(), 'http2_max_concurrent_streams 16; # Bulkhead') !== false, 'many clients: the stream line is replaced, not added twice');
+ok($fconf() === str_replace("pm.max_children = 50\n", "; Bulkhead: Web GUI request limits (Unraid's own value: 50)\npm.max_children = 80\n", $FP) && bh_webgui_conf()[0] === 80, 'many clients: pm.max_children = 80 with a note line that keeps Unraid\'s own value; the limit reads back as 80');
+ok(array_slice($calls(), 2) === [$calls()[2], 'rc.nginx reload', 'php-fpm -t', 'rc.php-fpm reload'] && strpos($st['fpm']['msg'], 'new master process') !== false && $st['own'] === 50, 'many clients: nginx first, then php-fpm -t and rc.php-fpm reload, confirmed by a new master');
+$st = bh_wl_apply($wc('small-server'), $W + 90, true);
+ok(substr_count($fconf(), 'Bulkhead') === 1 && strpos($fconf(), "(Unraid's own value: 50)\npm.max_children = 30\n") !== false && $st['own'] === 50, 'another worker number replaces the first: one note, Unraid\'s own value still 50');
+/* a foreign change while applied stays, and off takes out only Bulkhead's own */
+file_put_contents("$R/etc/nginx/nginx.conf", $nconf() . "# added by someone else\n");
+$n0 = count($calls());
+$st = bh_wl_apply($wc('small-server'), $W + 120);
+ok($st['status'] === 'applied' && count($calls()) === $n0, 'a change by something else elsewhere in nginx.conf is left alone');
+$st = bh_wl_apply($wc('off'), $W + 150, true);
+ok($nconf() === $NG . "# added by someone else\n" && $fconf() === $FP && $st['status'] === 'off' && strpos($st['restored'][0], 'something else changed the file') !== false && strpos($st['restored'][1], 'identical to the one before') !== false && strpos($st['restored'][1], md5($FP)) !== false, 'off: only Bulkhead\'s own line goes; www.conf is byte-identical again, with the md5 as proof: ' . implode(' | ', $st['restored']));
+ok(array_slice($calls(), $n0) === ['rc.nginx reload', 'rc.php-fpm reload'], 'off: both services are reloaded');
+/* the round trip without any other change: byte-identical */
+$wlReset();
+bh_wl_apply($wc('many-clients'), $W, true);
+ok($nconf() !== $NG && $fconf() !== $FP, 'control: both files are changed while the option is on');
+$done = bh_restore_all(true);
+ok($nconf() !== $NG && $fconf() !== $FP && is_file(bh_state('webgui-limits.json')), 'restart and update (keep): the limits stay in both files');
+@unlink(bh_state('webgui-limits.json'));
+$done = bh_restore_all();
+ok(md5($nconf()) === md5($NG) && md5($fconf()) === md5($FP) && count(array_filter($done, fn($x) => strpos($x, '/etc/') === 0)) === 2, 'stop and removal: both files are byte-identical to the originals, also with the state file gone: ' . implode(' | ', $done));
+ok(array_filter(bh_restore_all(), fn($x) => strpos($x, '/etc/') === 0) === [] && bh_wl_restore() === [], 'a second restore finds nothing to do in the two files');
+/* failures */
+$wlReset(); touch("$R/nginx-t-fails");
+$st = bh_wl_apply($wc('household'), $W, true);
+ok($st['status'] === 'failed' && $nconf() === $NG && $fconf() === $FP && strpos($st['msg'], 'nginx -t refuses the configuration with the new stream limit (nginx: [emerg] refused in') === 0 && $st['tries'] === 1 && $st['retry_at'] === $W + 300, 'nginx -t refuses the candidate: nothing is written, the reason is kept, next try in 5 minutes');
+ok(!in_array('rc.nginx reload', $calls(), true) && count($calls()) === 2, 'nginx -t refused: no reload; the untouched configuration was tested too, to tell whose fault it is');
+$n0 = count($calls());
+bh_wl_apply($wc('household'), $W + 30);
+ok(count($calls()) === $n0, 'no new try before the 5 minutes are over');
+bh_wl_apply($wc('household'), $W + 300); $st = bh_wl_apply($wc('household'), $W + 600);
+ok($st['tries'] === 3 && $st['gave_up'] === true && count($calls()) === $n0 + 4, 'after 3 failures in a row Bulkhead stops trying');
+$st = bh_wl_apply($wc('household'), $W + 5000);
+[$lvl, $txt] = bh_wl_summary($wc('household'), $W + 5001);
+ok(count($calls()) === $n0 + 4 && $lvl === 'act' && strpos($txt, 'tried 3 times') !== false, "gave up: no further try, and the summary says so: $txt");
+unlink("$R/nginx-t-fails");
+$st = bh_wl_apply($wc('household'), $W + 5030, true);
+ok($st['status'] === 'applied' && $st['tries'] === 0 && strpos($nconf(), 'streams 16;') !== false, 'saving the settings again starts over, and it applies once the test passes');
+$wlReset(); touch("$R/nginx-t-fails-all");
+$st = bh_wl_apply($wc('household'), $W, true);
+ok($st['status'] === 'failed' && $nconf() === $NG && strpos($st['msg'], 'before any change by Bulkhead') !== false, 'nginx -t fails on the untouched configuration too: said as such, nothing written');
+$wlReset(); touch("$R/nginx-reload-dead");
+$st = bh_wl_apply($wc('household'), $W, true);
+ok($st['status'] === 'failed' && $nconf() === $NG && strpos($st['msg'], 'no new nginx worker process appeared') !== false && strpos($st['msg'], 'was put back as it was') !== false && strpos($st['msg'], 'not reloaded') !== false, 'a reload that shows no new worker: nginx.conf is put back at once: ' . $st['msg']);
+$wlReset(); touch("$R/fpm-t-fails");
+$st = bh_wl_apply($wc('many-clients'), $W, true);
+[$lvl, $txt] = bh_wl_summary($wc('many-clients'), $W + 1);
+ok($st['status'] === 'failed' && $fconf() === $FP && strpos($nconf(), 'streams 16;') !== false && strpos($st['msg'], 'php-fpm -t refuses pm.max_children = 80 (ERROR: [pool www]') === 0 && !in_array('rc.php-fpm reload', $calls(), true), 'php-fpm -t refuses: www.conf is put back at once, php-fpm is not reloaded');
+ok($lvl === 'act' && strpos($txt, 'The stream limit 16 is in place.') !== false, "summary after a php-fpm failure names what does hold: $txt");
+$wlReset(); touch("$R/fpm-reload-dead");
+$st = bh_wl_apply($wc('many-clients'), $W, true);
+ok($st['status'] === 'failed' && $fconf() === $FP && strpos($st['msg'], 'still the old process') !== false, 'a php-fpm reload that shows no new master: www.conf is put back');
+ok(count(array_keys($calls(), 'rc.php-fpm reload')) === 2 && substr_count($st['msg'], 'still the old process') === 2, 'and php-fpm is reloaded once more after the file is back, so the running one cannot keep the refused value: ' . $st['msg']);
+/* stands down */
+$wlReset();
+bh_wl_apply($wc('household'), $W, true);
+file_put_contents("$R/etc/nginx/nginx.conf", str_replace("    server_tokens off;\n", "    server_tokens off;\n    http2_max_concurrent_streams 100;\n", $nconf()));
+$st = bh_wl_apply($wc('household'), $W + 30);
+ok($st['status'] === 'retired' && substr_count($nconf(), 'http2_max_concurrent_streams') === 1 && strpos($nconf(), 'Bulkhead') === false && strpos($st['msg'], 'sets an HTTP/2 stream limit of its own') !== false, 'a stream limit set by the configuration itself: Bulkhead takes its own line out and stands down');
+ok(bh_wl_summary($wc('household'))[0] === 'watch', 'standing down is a watch line, not an error');
+$wlReset(); put('/etc/nginx/conf.d/servers.conf', "server {\n    http2 on;\n    http2_max_concurrent_streams 64;\n}\n");
+ok(bh_wl_apply($wc('household'), $W, true)['status'] === 'retired' && $nconf() === $NG, 'a stream limit in conf.d counts too');
+$wlReset(); put('/etc/nginx/conf.d/servers.conf', "server {\n    # http2_max_concurrent_streams 64;\n}\n");
+$st = bh_wl_apply($wc('household'), $W, true);
+ok($st['status'] === 'applied' && $st['h2'] === false && strpos(bh_wl_summary($wc('household'))[1], 'not served over HTTP/2') !== false, 'control: a commented-out line does not count; without "http2 on" the summary says the limit has no effect yet');
+$wlReset(); put('/etc/nginx/nginx.conf', str_replace("    auth_request /auth-request.php;\n", '', $NG)); $ng2 = $nconf();
+$st = bh_wl_apply($wc('household'), $W, true);
+ok($st['status'] === 'retired' && $nconf() === $ng2 && $fconf() === $FP && strpos($st['msg'], 'not the file this option was made and measured for') !== false && $calls() === [], 'a nginx.conf that is not the measured one: nothing is written or run');
+$wlReset(); put('/etc/php-fpm.d/www.conf', $FP . "[other]\npm.max_children = 5\n"); $fp2 = $fconf();
+$st = bh_wl_apply($wc('many-clients'), $W, true);
+ok($st['status'] === 'partial' && $fconf() === $fp2 && strpos($nconf(), 'streams 16;') !== false && $st['fpm']['state'] === 'differs' && bh_wl_summary($wc('many-clients'))[0] === 'watch', 'two pm.max_children lines: the worker limit is left alone, the stream limit applies, and that is said');
+/* not running yet (boot) */
+$wlReset(); put('/var/run/nginx.pid', "99999\n");
+$st = bh_wl_apply($wc('household'), $W, true);
+ok($st['status'] === 'waiting' && $nconf() === $NG && $calls() === [] && bh_wl_summary($wc('household'))[2] === false, 'the web server does not run yet: nothing is written, Bulkhead waits for the next scan');
+put('/var/run/nginx.pid', "300\n");
+ok(bh_wl_apply($wc('household'), $W + 30)['status'] === 'applied', 'once it runs, the next scan applies');
+/* a custom 128 writes no line */
+$wlReset();
+$st = bh_wl_apply($wc('custom', 128, 60), $W, true);
+ok($st['status'] === 'applied' && $nconf() === $NG && $st['nginx']['state'] === 'stock' && strpos($fconf(), 'pm.max_children = 60') !== false && !in_array('rc.nginx reload', $calls(), true), 'custom with 128 streams: no line is written and nginx is not reloaded; the worker number applies');
+bh_wl_restore();
+/* leave the fake server as the pages test expects it */
+$wlReset(); @unlink("$R/calls.log");
+foreach (glob("$R/proc/4[0-9][0-9][0-9]") as $d) { @unlink("$d/exe"); @unlink("$d/stat"); @rmdir($d); }
+@unlink("$R/next-pid");
+put('/etc/php-fpm.d/www.conf', "[www]\n;             pm.max_children      - the maximum number of children\npm = ondemand\npm.max_children = 50\n");
+bh_wl_confirm_s(10.0);
 echo "$n checks, $fail failed\n";
 exit($fail ? 1 : 0);

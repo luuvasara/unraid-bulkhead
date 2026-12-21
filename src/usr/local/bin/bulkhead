@@ -2,6 +2,8 @@
 <?php
 /* bulkhead - control and inspect Bulkhead.
  *   bulkhead start | stop | restart | status    the daemon (stop also puts back every value Bulkhead changed)
+ *   bulkhead stop --keep-webgui-limits           the same, but the web GUI request limits stay in the two files (used
+ *                                                by restart and by a plugin update: the next start finds them in place)
  *   bulkhead reload                              read the settings again and apply them now
  *   bulkhead restore                             put back every value Bulkhead changed (the daemon must be stopped)
  *   bulkhead flush                               copy the history to the flash drive now
@@ -47,7 +49,7 @@ function bh_start(): int {
   return 1;
 }
 
-function bh_stop(): int {
+function bh_stop(bool $keepLimits = false): int {
   if (bh_lock_held()) {
     /* the daemon looks for this file every second; no signal, because without PHP's pcntl a signal would end it
        before it puts anything back or copies its history */
@@ -65,7 +67,7 @@ function bh_stop(): int {
   if ($h === false || !flock($h, LOCK_EX | LOCK_NB)) { echo "bulkhead: could not take the lock; nothing was put back\n"; return 1; }
   $exe = bh_p('/usr/local/sbin/bulkhead-oomd');
   foreach (@scandir(bh_proc()) ?: [] as $d) if (ctype_digit($d) && @readlink(bh_proc("$d/exe")) === $exe) posix_kill((int)$d, 15);
-  $done = bh_restore_all();
+  $done = bh_restore_all($keepLimits);
   flock($h, LOCK_UN); fclose($h);
   echo "bulkhead stopped" . ($done ? '; put back: ' . implode('; ', $done) : '; nothing to put back') . "\n";
   return 0;
@@ -74,8 +76,8 @@ function bh_stop(): int {
 $cmd = $argv[1] ?? 'status';
 switch ($cmd) {
   case 'start': exit(bh_start());
-  case 'stop': exit(bh_stop());
-  case 'restart': $r = bh_stop(); exit($r === 0 ? bh_start() : $r);
+  case 'stop': exit(bh_stop(($argv[2] ?? '') === '--keep-webgui-limits'));
+  case 'restart': $r = bh_stop(true); exit($r === 0 ? bh_start() : $r);
   case 'reload':
   case 'apply':
     if (!bh_lock_held()) { echo "bulkhead is not running\n"; exit(1); }
@@ -106,7 +108,8 @@ switch ($cmd) {
     echo 'bulkheadd: ' . ($run ? 'running' : 'not running') . "\n";
     $age = isset($os['epoch']) ? time() - (int)$os['epoch'] : null;
     echo 'bulkhead-oomd: ' . ($cfg['OOM_MODE'] === 'off' ? 'off' : (($age !== null && $age < 30 && $run) ? $os['mode'] . ', available ' . bh_fmt((int)$os['available_kB'] * 1024) . ', threshold ' . bh_fmt((int)$os['threshold_kB'] * 1024) : 'not running')) . "\n";
-    foreach (['DOCKER_CAP_MODE', 'CONTAINER_CAP_MODE', 'PLUGIN_CAP_MODE', 'PROTECT_MODE', 'OOM_MODE'] as $k) echo "$k={$cfg[$k]}\n";
+    foreach (['DOCKER_CAP_MODE', 'CONTAINER_CAP_MODE', 'PLUGIN_CAP_MODE', 'PROTECT_MODE', 'OOM_MODE', 'WEBGUI_LIMITS'] as $k) echo "$k={$cfg[$k]}\n";
+    if ($cfg['WEBGUI_LIMITS'] !== 'off' || (bh_wl_state()['status'] ?? 'off') !== 'off') echo 'web GUI request limits: ' . bh_wl_summary($cfg)[1] . "\n";
     exit($run ? 0 : 3);
   default:
     fwrite(STDERR, "usage: bulkhead start|stop|restart|status|reload|restore|flush|plan|assess\n");

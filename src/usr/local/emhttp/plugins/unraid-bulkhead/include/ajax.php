@@ -19,16 +19,27 @@ switch ((string)($_POST['action'] ?? '')) {
     $in = json_decode((string)($_POST['config'] ?? ''), true);
     if (!is_array($in)) { bh_answer(false, 'Invalid settings'); break; }
     [$cur] = bh_config();
+    $wlWas = bh_wl_want($cur);
     $bad = [];
     foreach ($in as $k => $v) {
-      if (!is_string($k) || !array_key_exists($k, bh_schema()) || !is_string($v)) { $bad[] = is_string($k) ? $k : '?'; continue; }
+      if (!is_string($k) || !array_key_exists($k, bh_schema()) || !is_string($v)) { $bad[] = is_string($k) ? substr(preg_replace('/[^A-Za-z0-9_]/', '?', $k), 0, 40) : '?'; continue; }
       $n = bh_validate($k, $v);
-      if ($n === null) $bad[] = $k; else $cur[$k] = $n;
+      /* refused with the reason: what the value must be */
+      if ($n === null) { $why = bh_validate_why($k); $bad[] = $why !== '' ? "$k must be $why" : $k; } else $cur[$k] = $n;
     }
-    if ($bad) { bh_answer(false, 'Not valid: ' . implode(', ', array_slice($bad, 0, 10)) . '. Nothing was saved.'); break; }
+    if ($bad) { bh_answer(false, 'Not valid: ' . implode('; ', array_slice($bad, 0, 10)) . '. Nothing was saved.'); break; }
+    $cur = bh_wl_normalise($cur);
     if (!bh_config_write($cur)) { bh_answer(false, 'Cannot write the settings file'); break; }
     [$ok] = bh_exec([$bin, 'reload']);
-    bh_answer(true, $ok ? 'Saved and applied.' : 'Saved. The daemon is not running, so nothing was applied.');
+    $wlNow = bh_wl_want($cur);
+    $msg = $ok ? 'Saved and applied.' : 'Saved. The daemon is not running, so nothing was applied.';
+    if ($ok && $wlNow !== $wlWas) $msg = 'Saved. The web GUI request limits are ' . ($wlNow === null ? 'being taken out' : 'being applied') . ': the web server reloads within a few seconds, and the line under the setting then says what holds.';
+    echo json_encode(['ok' => true, 'message' => $msg, 'limits' => $ok && $wlNow !== $wlWas, 'preset' => $cur['WEBGUI_LIMITS']], JSON_INVALID_UTF8_SUBSTITUTE);
+    break;
+  case 'limitsState':
+    [$cur] = bh_config();
+    [$lvl, $txt, $settled] = bh_wl_summary($cur);
+    echo json_encode(['ok' => true, 'level' => $lvl, 'text' => $txt, 'settled' => $settled], JSON_INVALID_UTF8_SUBSTITUTE);
     break;
   case 'saveCaps':
     $in = json_decode((string)($_POST['caps'] ?? ''), true);

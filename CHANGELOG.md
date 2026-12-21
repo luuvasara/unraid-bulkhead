@@ -2,6 +2,12 @@
 
 Copied by the build from the <CHANGES> block of unraid-bulkhead.plg; edit the .plg, not this file.
 
+## 2026.12.21j
+- New option on the Settings tab, off by default: Web GUI request limits. It makes the burst of a page reload smaller, the one behind "server reached max_children setting (50)" in the system log: a limit on how many requests a browser may run at once on one connection (nginx http2_max_concurrent_streams) and, if wanted, another number of PHP workers (php-fpm pm.max_children). Presets with their reasons (One browser, Household, Small server, Many clients, Remote over a slow link) or your own numbers: stream limit 8 to 128, PHP workers 20 to 200.
+- How it is applied: one marked line in /etc/nginx/nginx.conf and, only when the worker number differs from Unraid's, one value in /etc/php-fpm.d/www.conf. Each is tested first (nginx -t, php-fpm -t), a failed test or reload puts the file back as it was, and the reload goes through Unraid's own rc scripts. Both files live in RAM: Bulkhead applies the numbers again after a boot, and Off, stopping or removing the plugin takes its change out again. A change of the PHP worker number reloads php-fpm, and a web GUI request under way at that moment fails once.
+- The Status tab (Web GUI workers) and `bulkhead status` say what holds: the numbers, since when, or why they were not applied. When Unraid's own files set a stream limit, the option stands down and says so.
+- A settings value that is refused now comes with what it must be (for example a whole number from 8 to 128).
+- `Restart daemon` and a plugin update keep the web GUI request limits in place; `bulkhead stop` and removing the plugin take them out.
 ## 2026.12.21i
 - Early OOM killer: the call that asks the kernel to free a killed process's memory at once now has the same time limit as the process name reads (1 s). When the call does not return in that time, the killer goes on with its next check and the kernel frees the memory when the process ends, as it always does. A process that waits like this is not chosen again: the next check goes to the next process. How a process is ended is unchanged.
 - The killer's status file has two new lines: release_timeouts and releases_waiting.

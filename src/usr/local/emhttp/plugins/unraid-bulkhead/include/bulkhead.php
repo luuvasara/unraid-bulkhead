@@ -147,7 +147,7 @@ function bh_fmt_cfg(int $b): string {
 function bh_round_up(int $b, int $step): int { return (int)(ceil($b / $step) * $step); }
 
 /* ---------- settings ---------- */
-/* key => [default, type, label]. Types: mode, size, size_or_empty, docker_cap, int:lo:hi, float:lo:hi, yesno, commlist, patterns */
+/* key => [default, type, label]. Types: mode, size, size_or_empty, docker_cap, int:lo:hi, float:lo:hi, yesno, commlist, patterns, enum:a,b,c */
 function bh_schema(): array {
   return [
     'DOCKER_CAP_MODE' => ['observe', 'mode'],
@@ -171,6 +171,9 @@ function bh_schema(): array {
     'SAMPLE_INTERVAL' => ['60', 'int:10:3600'],
     'FLASH_INTERVAL' => ['60', 'int:60:1440'],
     'RECOMMEND_FACTOR' => ['1.5', 'float:1.1:5'],
+    'WEBGUI_LIMITS' => ['off', 'enum:off,one-browser,household,small-server,many-clients,remote,custom'],
+    'WEBGUI_STREAMS' => ['128', 'int:8:128'],
+    'WEBGUI_WORKERS' => ['50', 'int:20:200'],
   ];
 }
 
@@ -183,6 +186,7 @@ function bh_validate(string $key, string $v): ?string {
   switch ($t[0]) {
     case 'mode': return in_array($v, BH_MODES, true) ? $v : null;
     case 'yesno': return in_array($v, ['yes', 'no'], true) ? $v : null;
+    case 'enum': return in_array($v, explode(',', $t[1]), true) ? $v : null;
     case 'int':
       if (preg_match('/^\d{1,8}$/', $v) !== 1) return null;
       $n = (int)$v;
@@ -218,6 +222,19 @@ function bh_validate(string $key, string $v): ?string {
       return implode(';', $out);
   }
   return null;
+}
+
+/* what a value of this key must be, for the message that refuses one; '' where the type has no short rule */
+function bh_validate_why(string $key): string {
+  $t = explode(':', bh_schema()[$key][1] ?? '');
+  switch ($t[0]) {
+    case 'int': return "a whole number from $t[1] to $t[2]";
+    case 'float': return "a number from $t[1] to $t[2]";
+    case 'mode': return 'one of ' . implode(', ', BH_MODES);
+    case 'yesno': return 'yes or no';
+    case 'enum': return 'one of ' . str_replace(',', ', ', $t[1]);
+  }
+  return '';
 }
 
 function bh_validate_size_value(string $v): ?string {
@@ -778,8 +795,427 @@ function bh_webgui_view(?array $fpm = null, ?int $now = null): array {
   elseif ($s['last_ep'] !== null) { $rows[] = ['Burst or held', 'now: neither. Last time: ' . $epText($s['last_ep'], false), $rule]; }
   else $rows[] = ['Burst or held', 'neither: the limit was not reached and no request waited since ' . $d((int)$s['since']), $rule];
   if ($s['episodes'] > 0) $rows[] = ['Episodes seen', $s['episodes'] . ' (' . ($s['episodes'] - $s['held_episodes']) . ' bursts, ' . $s['held_episodes'] . ' held)', $rule];
-  $rows[] = ['What Bulkhead does', 'It only shows these numbers: it does not change the limit and sends no notification about it. A higher limit only moves the ceiling: the same burst then starts more workers. A held pool has a cause to find: a page that takes long to answer, or a stalled server.', 'pm.max_children stays as Unraid set it'];
+  [$wlCfg] = bh_config();
+  [$wlLvl, $wlTxt] = bh_wl_summary($wlCfg, $now);
+  $rows[] = ['Web GUI request limits', $wlTxt, 'Settings tab: Web GUI request limits; ' . BH_NGINX_CONF . ', ' . BH_FPM_CONF . ', ' . bh_state('webgui-limits.json')];
+  $rows[] = ['What Bulkhead does', $wlLvl === 'off'
+    ? 'It only shows these numbers: it does not change the limit and sends no notification about it. A higher limit only moves the ceiling: the same burst then starts more workers. A held pool has a cause to find: a page that takes long to answer, or a stalled server. For bursts from a page reload, the Settings tab has an option that makes the burst itself smaller: Web GUI request limits (off by default).'
+    : 'It shows these numbers and keeps the Web GUI request limits chosen on the Settings tab in place (row above); it sends no notification about them. A higher worker limit only moves the ceiling: the same burst then starts more workers. A held pool has a cause to find: a page that takes long to answer, or a stalled server.',
+    $wlLvl === 'off' ? 'pm.max_children stays as Unraid set it' : 'Settings tab: Web GUI request limits'];
   return ['state' => $state, 'rows' => $rows];
+}
+
+/* ---------- Web GUI request limits ---------- */
+/* An option, off by default: one line in nginx's main file (how many requests a browser may run at once on one
+   HTTP/2 connection) and, when it differs from Unraid's, the pool's worker limit. Both files live in RAM, so the daemon
+   applies them at its start and keeps them in place; Off, stop and removal take exactly Bulkhead's own change out.
+   What Bulkhead wrote is marked in the files themselves, so putting it back never depends on a state file. */
+const BH_NGINX_CONF = '/etc/nginx/nginx.conf';
+const BH_NGINX_EXE = '/usr/sbin/nginx';
+const BH_WL_MARK = '# Bulkhead: Web GUI request limits';
+const BH_WL_FPM_NOTE = "; Bulkhead: Web GUI request limits (Unraid's own value: %d)";
+const BH_WL_NGINX_DEFAULT = 128;   // nginx's own http2_max_concurrent_streams when no line sets it
+const BH_WL_RETRY = 300;           // seconds between two tries after a failure
+const BH_WL_TRIES = 3;             // failures in a row before Bulkhead waits for a settings change or a restart
+/* lines of Unraid's nginx.conf as the presets were measured with it; without one of them the numbers no longer hold */
+const BH_WL_EXPECT = ['include /etc/nginx/conf.d/servers.conf;', 'auth_request /auth-request.php;'];
+
+/* name => [label, stream limit, PHP workers, who it is for, why]; custom has no numbers of its own */
+function bh_wl_presets(): array {
+  return [
+    'off' => ['Off', null, null, 'The default, and anyone content with Unraid as it comes.', "Bulkhead changes nothing: Unraid's own values (nginx's default of 128 streams, 50 PHP workers)."],
+    'one-browser' => ['One browser', 32, 50, 'One person, one browser at a time, on the local network.', 'One browser peaks at about 33 workers, well under 50. 32 is the closest to the HTTP/2 recommendation of 100 that still fits.'],
+    'household' => ['Household', 16, 50, 'A PC plus a phone or tablet: two or three browsers on the GUI at times.', 'Each browser takes about 16 to 22 workers, so two or three fit under 50 at the same time (calculated for more than one, measured for one).'],
+    'small-server' => ['Small server', 16, 30, 'Little RAM, and the GUI is rarely open.', 'Fewer PHP processes, less memory. One browser still fits (about 22). Extra requests wait in the queue instead of failing.'],
+    'many-clients' => ['Many clients', 16, 80, 'Several devices or tools that poll the GUI (dashboards, home automation), and RAM to spare.', 'Room for about four browsers at 16. Costs memory per worker (see PHP workers below).'],
+    'remote' => ['Remote over a slow link', 32, 50, 'A GUI mostly reached over a VPN or remote access.', 'A lower limit needs more round trips per page: at 32 a page needs about 10, at 16 about 19 (calculated, not measured).'],
+    'custom' => ['Custom', null, null, 'Everyone else.', 'Your own numbers in the two fields below: stream limit 8 to 128, PHP workers 20 to 200.'],
+  ];
+}
+
+/* [stream limit, PHP workers] the settings ask for, or null when the option is off */
+function bh_wl_want(array $cfg): ?array {
+  $p = (string)($cfg['WEBGUI_LIMITS'] ?? 'off');
+  if ($p === 'off') return null;
+  $pre = bh_wl_presets()[$p] ?? null;
+  if ($pre !== null && $pre[1] !== null) return [$pre[1], $pre[2]];
+  return [(int)($cfg['WEBGUI_STREAMS'] ?? BH_WL_NGINX_DEFAULT), (int)($cfg['WEBGUI_WORKERS'] ?? 50)];
+}
+
+/* What the Settings tab saves: a named preset whose numbers were edited is saved as custom (the name would no longer
+   say what is applied), and a named preset keeps its own numbers in the two fields. */
+function bh_wl_normalise(array $cfg): array {
+  $p = (string)($cfg['WEBGUI_LIMITS'] ?? 'off');
+  $pre = bh_wl_presets()[$p] ?? null;
+  if ($pre === null || $pre[1] === null) return $cfg;
+  if ((int)$cfg['WEBGUI_STREAMS'] !== $pre[1] || (int)$cfg['WEBGUI_WORKERS'] !== $pre[2]) $cfg['WEBGUI_LIMITS'] = 'custom';
+  return $cfg;
+}
+
+/* Run a command whose exit code and text matter, with a time limit: [exit code, output with stderr]; the code is
+   null when it could not start or did not end in time (then it is killed and not waited for). The output goes to a
+   file, not a pipe: Unraid's rc scripts start helpers that keep an inherited pipe open long after the script ended. */
+function bh_exec_rc(array $argv, float $sec, int $max = 65536): array {
+  static $parked = [];
+  foreach ($parked as $i => $h) if (!proc_get_status($h)['running']) { proc_close($h); unset($parked[$i]); }
+  if (count($parked) >= BH_EXEC_PARKED) return [null, 'too many earlier commands have not ended'];
+  @mkdir(bh_run(), 0755, true);
+  $tmp = bh_run('cmd.' . getmypid() . '.out');
+  $p = @proc_open($argv, [0 => ['file', '/dev/null', 'r'], 1 => ['file', $tmp, 'w'], 2 => ['file', $tmp, 'a']], $pipes);
+  if (!is_resource($p)) { @unlink($tmp); return [null, 'cannot start ' . $argv[0]]; }
+  $deadline = microtime(true) + $sec; $code = null;
+  while (true) {
+    $s = proc_get_status($p);
+    if (!$s['running']) { $code = (int)$s['exitcode']; break; }   // the exit code is given once: taken here
+    if (microtime(true) >= $deadline) break;
+    usleep(50000);
+  }
+  $out = (string)bh_read($tmp, $max);
+  @unlink($tmp);
+  if ($code === null) { @proc_terminate($p, 9); $parked[] = $p; return [null, $out]; }
+  proc_close($p);
+  return [$code, $out];
+}
+
+/* the line of a command's output that says what is wrong, as one line of plain text */
+function bh_wl_errline(string $out): string {
+  $lines = array_values(array_filter(array_map('trim', explode("\n", $out)), fn($l) => $l !== ''));
+  if (!$lines) return 'no output';
+  $pick = $lines[count($lines) - 1];
+  foreach ($lines as $l) if (preg_match('/\[(emerg|alert|crit|error)\]|\bERROR\b/', $l) === 1) { $pick = $l; break; }
+  return substr((string)preg_replace('/[^\x20-\x7e]/', '?', $pick), 0, 300);
+}
+
+/* seconds to wait for the new processes after a reload */
+function bh_wl_confirm_s(?float $set = null): float {
+  static $s = 10.0;
+  if ($set !== null) $s = $set;
+  return $s;
+}
+
+/* processes whose program file is $exe: pid => parent pid */
+function bh_wl_pids(string $exe): array {
+  $o = [];
+  foreach (@scandir(bh_proc()) ?: [] as $d) {
+    if (!ctype_digit($d) || @readlink(bh_proc("$d/exe")) !== $exe) continue;
+    $st = bh_read(bh_proc("$d/stat"), 4096);
+    if ($st === null || ($rp = strrpos($st, ')')) === false) continue;
+    $f = explode(' ', trim(substr($st, $rp + 1)));
+    if (isset($f[1])) $o[(int)$d] = (int)$f[1];
+  }
+  return $o;
+}
+
+/* the web server's master: the pid in its pid file when that process runs nginx's program file, else 0 */
+function bh_wl_nginx_master(): int {
+  $pid = (int)trim((string)bh_read(bh_p('/var/run/nginx.pid'), 32));
+  return $pid > 1 && @readlink(bh_proc("$pid/exe")) === BH_NGINX_EXE ? $pid : 0;
+}
+
+/* a file in /etc written whole, with the mode it had */
+function bh_wl_write(string $f, string $data): bool {
+  $mode = @fileperms($f);
+  $tmp = "$f.tmp." . getmypid();
+  if (@file_put_contents($tmp, $data) !== strlen($data)) { @unlink($tmp); return false; }
+  @chmod($tmp, $mode !== false ? ($mode & 0777) : 0644);
+  if (@rename($tmp, $f)) return true;
+  @unlink($tmp);
+  return false;
+}
+
+function bh_wl_nginx_strip(string $c): string {
+  return (string)preg_replace('/^[ \t]*http2_max_concurrent_streams[ \t]+\d+;[ \t]*' . preg_quote(BH_WL_MARK, '/') . '\n/m', '', $c);
+}
+function bh_wl_nginx_set(string $base, int $n): string {
+  return (string)preg_replace('/^http \{[ \t]*\n/m', '$0' . "    http2_max_concurrent_streams $n; " . BH_WL_MARK . "\n", $base, 1);
+}
+
+/* Why the option stands down on this server, or '' when it applies. $base is nginx.conf without Bulkhead's own line. */
+function bh_wl_nginx_retire(string $base): string {
+  $set = '/^[ \t]*http2_max_concurrent_streams\b/m';
+  if (preg_match($set, $base) === 1) return BH_NGINX_CONF . ' sets an HTTP/2 stream limit of its own (http2_max_concurrent_streams), so Bulkhead leaves the web server and PHP settings as they are: the option is no longer needed for this.';
+  foreach (@glob(bh_p('/etc/nginx/conf.d') . '/*.conf') ?: [] as $f) {
+    if (preg_match($set, (string)bh_read($f, 1048576)) === 1) return '/etc/nginx/conf.d/' . basename($f) . ' sets an HTTP/2 stream limit of its own (http2_max_concurrent_streams), so Bulkhead leaves the web server and PHP settings as they are: the option is no longer needed for this.';
+  }
+  $differs = BH_NGINX_CONF . ' is not the file this option was made and measured for (%s), so Bulkhead leaves the web server and PHP settings as they are. A later Bulkhead version may support it.';
+  if (preg_match_all('/^http \{[ \t]*$/m', $base) !== 1) return sprintf($differs, 'no single "http {" line');
+  foreach (BH_WL_EXPECT as $l) {
+    if (preg_match('/^[ \t]*' . preg_quote($l, '/') . '[ \t]*$/m', $base) !== 1) return sprintf($differs, 'a line it relies on is gone');
+  }
+  return '';
+}
+
+/* [www.conf without Bulkhead's change, Unraid's own pm.max_children]; the value is null when the file has not
+   exactly one such line (then Bulkhead does not write it) */
+function bh_wl_fpm_base(string $c): array {
+  $note = str_replace('%d', '(\d+)', preg_quote(BH_WL_FPM_NOTE, '/'));
+  $base = (string)preg_replace('/^' . $note . '\n([ \t]*pm\.max_children[ \t]*=[ \t]*)\d+/m', '${2}${1}', $c);
+  if (preg_match_all('/^[ \t]*pm\.max_children[ \t]*=[ \t]*(\d+)[ \t]*$/m', $base, $m) !== 1) return [$base, null];
+  return [$base, (int)$m[1][0]];
+}
+function bh_wl_fpm_set(string $base, int $n, int $own): string {
+  return (string)preg_replace('/^([ \t]*pm\.max_children[ \t]*=[ \t]*)\d+([ \t]*)$/m', sprintf(BH_WL_FPM_NOTE, $own) . "\n" . '${1}' . $n . '${2}', $base, 1);
+}
+
+/* true when the web GUI is served over HTTP/2 at all (https on); the stream limit does nothing otherwise */
+function bh_wl_http2(): bool {
+  foreach (@glob(bh_p('/etc/nginx/conf.d') . '/*.conf') ?: [] as $f) {
+    if (preg_match('/^[ \t]*http2[ \t]+on[ \t]*;|^[ \t]*listen[ \t][^;#]*\bhttp2\b/m', (string)bh_read($f, 1048576)) === 1) return true;
+  }
+  return false;
+}
+
+/* Reload through Unraid's own script, then look for the proof. [true, text] done; [false, text] not confirmed;
+   [null, text] the service does not run, so there was nothing to reload. */
+function bh_wl_nginx_reload(): array {
+  $before = bh_wl_pids(BH_NGINX_EXE);
+  if (bh_wl_nginx_master() === 0) return [null, 'nginx is not running, so nothing was reloaded'];
+  [$rc, $out] = bh_exec_rc([bh_p('/etc/rc.d/rc.nginx'), 'reload'], 90.0);
+  if ($rc === null) return [false, 'rc.nginx reload did not end within 90 s'];
+  $until = microtime(true) + bh_wl_confirm_s();
+  do {
+    /* a worker that was not there before, child of the master the pid file names now (a full restart renames it) */
+    $now = bh_wl_pids(BH_NGINX_EXE); $master = bh_wl_nginx_master();
+    foreach ($now as $pid => $pp) if (!isset($before[$pid]) && $master > 0 && $pp === $master) return [true, 'nginx reloaded (new worker process, pid ' . $pid . ')'];
+    usleep(200000);
+  } while (microtime(true) < $until);
+  return [false, 'rc.nginx reload ran, but no new nginx worker process appeared within ' . (int)bh_wl_confirm_s() . ' s (' . bh_wl_errline($out) . ')'];
+}
+function bh_wl_fpm_reload(): array {
+  $w = bh_webgui_workers();
+  if ($w === null) return [null, 'php-fpm is not running, so nothing was reloaded'];
+  [$rc, $out] = bh_exec_rc([bh_p('/etc/rc.d/rc.php-fpm'), 'reload'], 30.0);
+  if ($rc === null) return [false, 'rc.php-fpm reload did not end within 30 s'];
+  $until = microtime(true) + bh_wl_confirm_s();
+  do {
+    $w2 = bh_webgui_workers();
+    if ($w2 !== null && $w2[0] !== $w[0]) return [true, 'php-fpm reloaded (new master process, pid ' . $w2[0] . ')'];
+    usleep(200000);
+  } while (microtime(true) < $until);
+  return [false, 'rc.php-fpm reload ran, but ' . ($w2 === null ? 'no php-fpm master runs' : 'the php-fpm master is still the old process') . ' after ' . (int)bh_wl_confirm_s() . ' s (' . bh_wl_errline($out) . ')'];
+}
+
+function bh_wl_state(): array { return bh_read_json(bh_state('webgui-limits.json'), 65536) ?? []; }
+
+/* Take Bulkhead's own change out of both files and reload what runs. Used by Off, stop, removal and when the option
+   stands down. Looks at the files themselves, so it also works when the state file is gone. Returns what was done. */
+function bh_wl_restore(): array {
+  $done = [];
+  $st = bh_wl_state();
+  $same = function (?string $want, string $now): string {
+    if ($want === null) return '';
+    return md5($now) === $want ? ' (the file is identical to the one before Bulkhead changed it, md5 ' . $want . ')' : ' (something else changed the file meanwhile: only Bulkhead\'s own change was taken out)';
+  };
+  $f = bh_p(BH_NGINX_CONF);
+  $cur = bh_read($f, 1048576);
+  if ($cur !== null && ($base = bh_wl_nginx_strip($cur)) !== $cur) {
+    if (!bh_wl_write($f, $base)) $done[] = BH_NGINX_CONF . ': could not be written, the stream limit line is still in it';
+    else {
+      [, $txt] = bh_wl_nginx_reload();
+      $done[] = BH_NGINX_CONF . ': the stream limit line taken out' . $same($st['nginx']['orig_md5'] ?? null, $base) . "; $txt";
+    }
+  }
+  $f = bh_p(BH_FPM_CONF);
+  $cur = bh_read($f, 1048576);
+  if ($cur !== null) {
+    [$base, $own] = bh_wl_fpm_base($cur);
+    if ($base !== $cur) {
+      if (!bh_wl_write($f, $base)) $done[] = BH_FPM_CONF . ': could not be written, Bulkhead\'s worker limit is still in it';
+      else {
+        [, $txt] = bh_wl_fpm_reload();
+        $done[] = BH_FPM_CONF . ': pm.max_children back to ' . ($own ?? 'its own value') . $same($st['fpm']['orig_md5'] ?? null, $base) . "; $txt";
+      }
+    }
+  }
+  @unlink(bh_state('webgui-limits.json'));
+  return $done;
+}
+
+/* Called by the daemon at its start, after a settings change ($fresh) and at every scan: brings both files to what
+   the settings ask for, tests before each reload, puts the file back as it was when a test or a reload fails, and
+   records the outcome for the pages. Does nothing, and reads neither file, while the option is off and nothing of
+   Bulkhead's is recorded. */
+function bh_wl_apply(array $cfg, ?int $now = null, bool $fresh = false): array {
+  $now ??= time();
+  $want = bh_wl_want($cfg);
+  $file = bh_state('webgui-limits.json');
+  $st = bh_wl_state();
+  if ($want === null) {
+    if ($st === [] || ($st['status'] ?? '') === 'off') return $st === [] ? ['status' => 'off'] : $st;
+    $done = bh_wl_restore();
+    foreach ($done as $d) bh_syslog("Web GUI request limits off: $d");
+    $st = ['v' => 1, 't' => $now, 'status' => 'off', 'want' => null, 'restored' => $done];
+    bh_write_json($file, $st);
+    return $st;
+  }
+  $prev = $st;
+  if ($fresh || ($st['want'] ?? null) !== $want) { $st['tries'] = 0; $st['retry_at'] = 0; $st['gave_up'] = false; }
+  $st = ['v' => 1, 'want' => $want] + $st;
+  $st['want'] = $want;
+  unset($st['restored']);
+  $save = function () use (&$st, $prev, $file, $now): array {
+    if ($st != $prev) { $st['t'] = $now; bh_write_json($file, $st); }
+    return $st;
+  };
+  $fail = function (string $part, string $msg) use (&$st, $now): void {
+    $st[$part] = ['state' => 'failed', 'msg' => $msg, 't' => $now] + ($st[$part] ?? []);
+    $st['status'] = 'failed'; $st['msg'] = $msg;
+    $st['tries'] = (int)($st['tries'] ?? 0) + 1;
+    $st['gave_up'] = $st['tries'] >= BH_WL_TRIES;
+    $st['retry_at'] = $st['gave_up'] ? 0 : $now + BH_WL_RETRY;
+    bh_syslog("Web GUI request limits: $msg");
+  };
+  $nf = bh_p(BH_NGINX_CONF); $ff = bh_p(BH_FPM_CONF);
+  $nCur = bh_read($nf, 1048576); $fCur = bh_read($ff, 1048576);
+  if ($nCur === null || $fCur === null) {
+    $st['status'] = 'waiting'; $st['msg'] = ($nCur === null ? BH_NGINX_CONF : BH_FPM_CONF) . ' cannot be read; Bulkhead looks again at its next scan.';
+    return $save();
+  }
+  $nBase = bh_wl_nginx_strip($nCur);
+  $why = bh_wl_nginx_retire($nBase);
+  if ($why !== '') {
+    $done = bh_wl_restore();
+    foreach ($done as $d) bh_syslog("Web GUI request limits stand down: $d");
+    if (($prev['status'] ?? '') !== 'retired') bh_syslog("Web GUI request limits: $why");
+    $st = ['v' => 1, 'want' => $want, 'status' => 'retired', 'msg' => $why, 't' => ($prev['status'] ?? '') === 'retired' && !$done ? ($prev['t'] ?? $now) : $now];
+    bh_write_json($file, $st);   // bh_wl_restore removed the file
+    return $st;
+  }
+  $nTarget = $want[0] >= BH_WL_NGINX_DEFAULT ? $nBase : bh_wl_nginx_set($nBase, $want[0]);
+  [$fBase, $fOwn] = bh_wl_fpm_base($fCur);
+  $fTarget = $fOwn === null ? null : ($want[1] === $fOwn ? $fBase : bh_wl_fpm_set($fBase, $want[1], $fOwn));
+  $needN = $nCur !== $nTarget;
+  $needF = $fTarget !== null && $fCur !== $fTarget;
+  $st['h2'] = bh_wl_http2();
+  $st['own'] = $fOwn;
+  if ($fTarget === null) $st['fpm'] = ['state' => 'differs', 'msg' => BH_FPM_CONF . ' has not exactly one pm.max_children line, so Bulkhead leaves the worker limit alone.', 't' => $st['fpm']['t'] ?? $now];
+  if (!$needN && !$needF) {
+    /* in place: also the case after a daemon restart, or when the state file was lost */
+    if (($st['nginx']['state'] ?? '') !== ($nTarget === $nBase ? 'stock' : 'applied') || ($st['nginx']['value'] ?? null) !== $want[0])
+      $st['nginx'] = ['state' => $nTarget === $nBase ? 'stock' : 'applied', 'value' => $want[0], 't' => $now, 'orig_md5' => md5($nBase), 'md5' => md5($nTarget), 'msg' => 'found in place'];
+    if ($fTarget !== null && (($st['fpm']['state'] ?? '') !== ($fTarget === $fBase ? 'stock' : 'applied') || ($st['fpm']['value'] ?? null) !== $want[1]))
+      $st['fpm'] = ['state' => $fTarget === $fBase ? 'stock' : 'applied', 'value' => $want[1], 't' => $now, 'orig_md5' => md5($fBase), 'md5' => md5($fTarget), 'msg' => 'found in place'];
+    $st['status'] = $fTarget === null ? 'partial' : 'applied';
+    $st['msg'] = ''; $st['tries'] = 0; $st['retry_at'] = 0; $st['gave_up'] = false;
+    return $save();
+  }
+  if (!empty($st['gave_up'])) { $st['status'] = 'failed'; return $save(); }
+  if ((int)($st['retry_at'] ?? 0) > $now) return $save();
+  if (bh_wl_nginx_master() === 0 || bh_webgui_workers() === null) {
+    $st['status'] = 'waiting'; $st['msg'] = 'The web server (nginx) or php-fpm is not running yet; Bulkhead applies the limits at the first scan after both run.';
+    return $save();
+  }
+  $st['status'] = 'applied'; $st['msg'] = '';
+  if ($needN) {
+    $nginx = bh_p(BH_NGINX_EXE);
+    /* beside nginx.conf, not in the state folder: nginx reads relative includes (fastcgi_params in Unraid's servers.conf)
+       from the folder of the file it is given, so a candidate anywhere else fails the test for a reason of its own */
+    $cand = $nf . '.bulkhead-test';
+    if (!bh_write_atomic($cand, $nTarget)) $fail('nginx', "cannot write $cand, so nothing was changed");
+    else {
+      [$rc, $out] = bh_exec_rc([$nginx, '-t', '-c', $cand], 30.0);
+      @unlink($cand);
+      if ($rc !== 0) {
+        [$rc0, $out0] = bh_exec_rc([$nginx, '-t', '-c', $nf], 30.0);
+        $fail('nginx', $rc0 !== 0
+          ? "the web server's own configuration test (nginx -t) fails as the configuration is now, before any change by Bulkhead (" . bh_wl_errline($out0) . '), so ' . BH_NGINX_CONF . ' was left as it is'
+          : 'nginx -t refuses the configuration with the new stream limit (' . bh_wl_errline($out) . '), so ' . BH_NGINX_CONF . ' was left as it is');
+      } elseif (!bh_wl_write($nf, $nTarget)) $fail('nginx', 'cannot write ' . BH_NGINX_CONF);
+      else {
+        [$ok, $txt] = bh_wl_nginx_reload();
+        if ($ok !== true) {
+          $back = bh_wl_write($nf, $nCur);
+          [$ok2, $txt2] = bh_wl_nginx_reload();
+          $fail('nginx', "$txt; " . ($back ? BH_NGINX_CONF . ' was put back as it was' : BH_NGINX_CONF . ' could not be put back') . ($ok2 === true ? ' and nginx reloaded again' : " ($txt2)"));
+        } else {
+          $st['nginx'] = ['state' => $nTarget === $nBase ? 'stock' : 'applied', 'value' => $want[0], 't' => $now, 'orig_md5' => md5($nBase), 'md5' => md5($nTarget), 'msg' => $txt];
+          bh_syslog('Web GUI request limits: ' . ($nTarget === $nBase ? 'stream limit line taken out of ' . BH_NGINX_CONF . ' (nginx\'s default of ' . BH_WL_NGINX_DEFAULT . ' applies)' : "http2_max_concurrent_streams {$want[0]} written to " . BH_NGINX_CONF) . "; $txt");
+        }
+      }
+    }
+  }
+  if ($needF && $st['status'] !== 'failed') {
+    if (!bh_wl_write($ff, (string)$fTarget)) $fail('fpm', 'cannot write ' . BH_FPM_CONF);
+    else {
+      [$rc, $out] = bh_exec_rc([bh_p(BH_FPM_EXE), '-t'], 30.0);
+      if ($rc !== 0) {
+        $back = bh_wl_write($ff, $fCur);
+        $fail('fpm', "php-fpm -t refuses pm.max_children = {$want[1]} (" . bh_wl_errline($out) . '); ' . BH_FPM_CONF . ($back ? ' was put back as it was' : ' could not be put back'));
+      } else {
+        [$ok, $txt] = bh_wl_fpm_reload();
+        if ($ok !== true) {
+          $back = bh_wl_write($ff, $fCur);
+          $again = '';
+          if (bh_webgui_workers() === null) {
+            bh_exec_rc([bh_p('/etc/rc.d/rc.php-fpm'), 'start'], 60.0);
+            $txt .= bh_webgui_workers() !== null ? '; php-fpm was started again' : '; php-fpm did not start again: run /etc/rc.d/rc.php-fpm start';
+          } elseif ($back) {
+            /* the reload may have happened without being seen: reload once more, so the running php-fpm has the file's value again */
+            [$ok2, $txt2] = bh_wl_fpm_reload();
+            $again = $ok2 === true ? ' and php-fpm reloaded again' : " ($txt2)";
+          }
+          $fail('fpm', "$txt; " . BH_FPM_CONF . ($back ? ' was put back as it was' : ' could not be put back') . $again);
+        } else {
+          $st['fpm'] = ['state' => $fTarget === $fBase ? 'stock' : 'applied', 'value' => $want[1], 't' => $now, 'orig_md5' => md5($fBase), 'md5' => md5((string)$fTarget), 'msg' => $txt];
+          bh_syslog("Web GUI request limits: pm.max_children {$want[1]} written to " . BH_FPM_CONF . " (Unraid's own value: $fOwn); $txt");
+        }
+      }
+    }
+  }
+  if ($st['status'] !== 'failed') {
+    /* the part that needed no write is recorded too, so the pages can say what holds */
+    if (!$needN && !isset($st['nginx']['state'])) $st['nginx'] = ['state' => $nTarget === $nBase ? 'stock' : 'applied', 'value' => $want[0], 't' => $now, 'orig_md5' => md5($nBase), 'md5' => md5($nTarget), 'msg' => 'found in place'];
+    if (!$needF && $fTarget !== null && !isset($st['fpm']['state'])) $st['fpm'] = ['state' => $fTarget === $fBase ? 'stock' : 'applied', 'value' => $want[1], 't' => $now, 'orig_md5' => md5($fBase), 'md5' => md5($fTarget), 'msg' => 'found in place'];
+    $st['status'] = $fTarget === null ? 'partial' : 'applied';
+    $st['tries'] = 0; $st['retry_at'] = 0; $st['gave_up'] = false;
+  }
+  return $save();
+}
+
+/* What holds now, as [level, one paragraph, settled]: for the Settings tab, the Status tab and the assessments.
+   settled = the daemon has dealt with the current settings (so a page that waits for the outcome can stop). */
+function bh_wl_summary(array $cfg, ?int $now = null): array {
+  $now ??= time();
+  $want = bh_wl_want($cfg);
+  $st = bh_wl_state();
+  $d = fn($t) => date('Y-m-d H:i:s', (int)$t);
+  if ($want === null) {
+    if (($st['status'] ?? 'off') !== 'off') return ['info', 'Off is chosen; Bulkhead puts Unraid\'s own values back within a second while its daemon runs.', false];
+    $back = $st['restored'] ?? [];
+    return ['off', 'Off: Bulkhead leaves the web server and PHP settings alone.' . ($back ? ' Put back on ' . $d($st['t'] ?? $now) . ': ' . implode('; ', $back) . '.' : ''), true];
+  }
+  if (($st['want'] ?? null) !== $want || !isset($st['status']) || $st['status'] === 'off')
+    return ['info', "Chosen: stream limit {$want[0]}, PHP workers {$want[1]}. Not applied yet: the Bulkhead daemon applies it within a second while it runs.", false];
+  $own = $st['own'] ?? null;
+  switch ($st['status']) {
+    case 'waiting': return ['info', 'Not applied yet. ' . ($st['msg'] ?? ''), false];
+    case 'retired': return ['watch', 'Not applied. ' . ($st['msg'] ?? ''), true];
+    case 'failed':
+      $next = !empty($st['gave_up']) ? 'Bulkhead tried ' . (int)$st['tries'] . ' times and now waits until the settings are saved again or its daemon restarts.' : 'Next try at ' . date('H:i:s', (int)($st['retry_at'] ?? $now)) . ' (try ' . ((int)($st['tries'] ?? 0) + 1) . ' of ' . BH_WL_TRIES . ').';
+      $kept = ($st['nginx']['state'] ?? '') === 'applied' ? " The stream limit {$st['nginx']['value']} is in place." : '';
+      return ['act', 'Failed: ' . ($st['msg'] ?? 'unknown') . ". $next$kept", true];
+  }
+  $n = $st['nginx'] ?? []; $f = $st['fpm'] ?? [];
+  $parts = [];
+  if (($n['state'] ?? '') === 'applied') $parts[] = "HTTP/2 stream limit {$n['value']} in " . BH_NGINX_CONF . ' since ' . $d($n['t']) . ' (' . ($n['msg'] ?? '') . ')';
+  elseif (($n['state'] ?? '') === 'stock') $parts[] = 'HTTP/2 stream limit: nginx\'s default of ' . BH_WL_NGINX_DEFAULT . ' kept (no line written)';
+  if (($f['state'] ?? '') === 'applied') $parts[] = "PHP workers {$f['value']} in " . BH_FPM_CONF . ($own !== null ? " instead of Unraid's $own" : '') . ' since ' . $d($f['t']) . ' (' . ($f['msg'] ?? '') . ')';
+  elseif (($f['state'] ?? '') === 'stock') $parts[] = "PHP workers: Unraid's own {$f['value']} kept (nothing written)";
+  elseif (($f['state'] ?? '') === 'differs') $parts[] = 'PHP workers not set: ' . ($f['msg'] ?? '');
+  $txt = 'Applied: ' . implode('; ', $parts) . '.';
+  if (($n['state'] ?? '') === 'applied' && empty($st['h2'])) $txt .= ' The web GUI of this server is not served over HTTP/2 (that needs https: Settings, Management Access, Use SSL/TLS), so the stream limit has no effect until it is.';
+  return [$st['status'] === 'partial' ? 'watch' : 'ok', $txt, true];
+}
+
+/* live numbers for the Settings tab, from the worker samples: null where nothing was measured in this boot */
+function bh_wl_live(): array {
+  $s = bh_read_json(bh_state('webgui.json'), 1048576);
+  $o = ['limit' => bh_webgui_conf()[0], 'peak' => null, 'peak_t' => 0, 'since' => 0, 'pss_avg' => null, 'pss_max' => null];
+  if (!is_array($s) || ($s['v'] ?? 0) !== 1 || ($s['boot'] ?? '') !== trim((string)bh_read(bh_proc('sys/kernel/random/boot_id'), 64))) return $o;
+  $o['peak'] = (int)$s['peak']; $o['peak_t'] = (int)$s['peak_t']; $o['since'] = (int)$s['since'];
+  if (($s['pss']['n'] ?? 0) > 0) $o['pss_avg'] = (int)$s['pss']['avg'];
+  if (($s['pss_max_seen'] ?? 0) > 0) $o['pss_max'] = (int)$s['pss_max_seen'];
+  return $o;
 }
 
 /* ---------- cgroups ---------- */
@@ -1287,13 +1723,15 @@ function bh_prune_plugin_groups(array &$j, array $active): void {
 }
 
 /* Everything Bulkhead changed, put back. Used by stop and by the plugin's removal. */
-function bh_restore_all(): array {
+function bh_restore_all(bool $keepLimits = false): array {
   $j = bh_journal();
   $j += ['files' => [], 'adj' => [], 'moved' => [], 'groups' => []];
   $done = bh_restore_files($j, ['#^docker/#']);
   $done = array_merge($done, bh_restore_group($j, BH_PROTECT_GROUP, true), bh_restore_group($j, BH_PLUGIN_GROUP, false));
   $done = array_merge($done, bh_restore_files($j, ['#.#']));
   bh_journal_save($j);
+  /* the web GUI request limits stay over a restart or an update of the plugin (two reloads less); they go at stop and removal */
+  if (!$keepLimits) $done = array_merge($done, bh_wl_restore());
   return $done;
 }
 
@@ -1921,6 +2359,8 @@ function bh_assessments(array $cfg, array $plan, array $cfgErrors = []): array {
       if (is_array($wg) && !empty($wg['held']) && abs(time() - (int)($wg['t'] ?? 0)) <= 6 * BH_WEBGUI_EVERY)
         $add('watch', 'Web GUI requests have been waiting for a free PHP worker for ' . bh_dur(time() - (int)$wg['wait_since']) . ' (' . (int)$wg['queue'] . ' waiting now, ' . (int)$wg['workers'] . ' workers).', 'Something keeps the workers busy: a page that takes long to answer, or a stalled server. A higher limit does not help with that.', 'ss -xl: Recv-Q of ' . ($wg['sock'] ?? '/var/run/php-fpm.sock') . ', sampled every ' . BH_WEBGUI_EVERY . ' s');
     }
+    [$wlLvl, $wlTxt] = bh_wl_summary($cfg);
+    if ($wlLvl !== 'off') $add($wlLvl === 'ok' ? 'info' : $wlLvl, "Web GUI request limits. $wlTxt", 'An option on the Settings tab, off by default: fewer requests at once per browser connection, so a page reload starts fewer PHP workers. Both files live in RAM; Off, stopping or removing Bulkhead takes its change out again.', BH_NGINX_CONF . ', ' . BH_FPM_CONF . ', ' . bh_state('webgui-limits.json'));
     $un = $pr['unreadable'] ?? [];
     if ($un) {
       $names = array_count_values(array_column($un, 'comm'));

@@ -3,7 +3,7 @@
 /* bulkheadd - the Bulkhead daemon: applies (or in observe mode only plans) the caps and the protection every
  * SCAN_INTERVAL, samples memory every SAMPLE_INTERVAL into RAM, copies the history to the flash drive every
  * FLASH_INTERVAL minutes, turns new lines of kills.csv into notifications, and keeps bulkhead-oomd running with the
- * current settings. It holds bulkheadd.lock for its whole life: "running" means that lock is held.
+ * current settings, and keeps the web GUI request limits in place when that option is on. It holds bulkheadd.lock for its whole life: "running" means that lock is held.
  * Stop: `bulkhead stop` (a flag file; SIGTERM too when PHP has pcntl); reload: `bulkhead reload` (a flag file). */
 $docroot = getenv('BH_DOCROOT') ?: '/usr/local/emhttp';
 require_once "$docroot/plugins/unraid-bulkhead/include/bulkhead.php";
@@ -59,6 +59,7 @@ $next = ['scan' => 0, 'sample' => 0, 'kills' => 0, 'flush' => time() + 600, 'tri
 $unreadSeen = [];
 $plan = [];
 $lastSummary = '';
+$wlFresh = true;
 while (!$stop) {
   if (is_file(bh_run('stop'))) { @unlink(bh_run('stop')); break; }
   if (is_file(bh_run('reload'))) { @unlink(bh_run('reload')); $reload = true; }
@@ -68,6 +69,7 @@ while (!$stop) {
     foreach ($cfgErr as $e) bh_log("setting: $e");
     $reload = false;
     $next['scan'] = 0;
+    $wlFresh = true;
   }
   /* the killer: running with the current settings, or stopped when off */
   $want = $cfg['OOM_MODE'] === 'off' ? null : bh_oomd_args($cfg);
@@ -97,6 +99,9 @@ while (!$stop) {
     $summary = json_encode([$plan['docker']['state'] ?? '', array_column($plan['containers'], 'state', 'name'), array_column($plan['plugins'], 'state', 'name'), $plan['protect']['mode'] ?? '']);
     if ($summary !== $lastSummary) { bh_log('plan: docker ' . ($plan['docker']['state'] ?? '-') . ', ' . count($plan['containers']) . ' containers, ' . count($plan['plugins']) . ' plugins, ' . count($plan['protect']['procs'] ?? []) . ' protected processes'); $lastSummary = $summary; }
     $next['scan'] = $now + (int)$cfg['SCAN_INTERVAL'];
+    /* the web GUI request limits (off by default): applied after a start or a settings change, kept in place after */
+    bh_wl_apply($cfg, $now, $wlFresh);
+    $wlFresh = false;
     if ($now >= $next['sample']) { bh_sample($cfg, $plan, $procs); $next['sample'] = $now + (int)$cfg['SAMPLE_INTERVAL']; }
   } elseif ($now >= $next['sample']) {
     bh_sample($cfg, $plan);

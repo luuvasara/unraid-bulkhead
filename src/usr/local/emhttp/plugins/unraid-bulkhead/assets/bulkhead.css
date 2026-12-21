@@ -46,7 +46,7 @@ table.bh-settings th.bh-h { padding-top: 16px; }
 /* Unraid's table rules keep cells on one line and stretch selects: the hints must wrap inside the page */
 table.bh-settings { table-layout: fixed; }
 table.bh-settings td.bh-hint, table.bh-settings td:last-child { white-space: normal; overflow-wrap: anywhere; }
-table.bh-settings select { width: auto; min-width: 10em; max-width: 22em; }
+table.bh-settings select { width: auto; min-width: 10em; max-width: min(22em, 100%); }
 /* Web GUI workers: one fact per row (fact, value, where it was read). On a narrow screen the three cells stack. */
 .bh-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 table.bh-facts th[scope=row] { width: 17em; }
@@ -60,4 +60,26 @@ table.bh-facts td.bh-lvl-watch-text { color: var(--bh-watch); font-weight: 600; 
   table.bh-facts tr, table.bh-facts th[scope=row], table.bh-facts td, table.bh-facts td.bh-source { display: block; width: auto; }
   table.bh-facts th[scope=row] { border-bottom: 0; padding-bottom: 0; }
   table.bh-facts td:not(.bh-source) { border-bottom: 0; }
+}
+/* Web GUI request limits: the presets table sits inside the settings table, whose cell rules (fixed first column,
+   one line) and Unraid's own (fixed row height) must not reach it. The chosen preset's row is marked. */
+table.bh-settings input[type=number] { width: 7em; }
+table.bh-settings input[type=number]:disabled { opacity: .55; }
+table.bh-settings table.bh-presets { table-layout: auto; width: 100%; margin: 6px 0 8px; }
+table.bh-settings table.bh-presets th, table.bh-settings table.bh-presets td,
+table.bh-settings table.bh-presets td:first-child, table.bh-settings table.bh-presets td:last-child {
+  width: auto; white-space: normal; overflow-wrap: anywhere; height: auto; line-height: 1.45; padding: .4em 8px; text-align: left;
+}
+table.bh-settings table.bh-presets th[scope=row] { white-space: nowrap; }
+/* the two number columns stay as narrow as their numbers and never break inside a word */
+table.bh-settings table.bh-presets .bh-num { white-space: nowrap; width: 1%; overflow-wrap: normal; word-break: normal; }
+table.bh-settings table.bh-presets tr.bh-preset-on th, table.bh-settings table.bh-presets tr.bh-preset-on td { background: var(--bh-tint); }
+table.bh-settings table.bh-presets tr.bh-preset-on th[scope=row] { box-shadow: inset 3px 0 0 var(--bh-info); }
+@media (max-width: 900px) {
+  table.bh-settings table.bh-presets thead { display: none; }
+  table.bh-settings table.bh-presets tr, table.bh-settings table.bh-presets th[scope=row], table.bh-settings table.bh-presets td { display: block; width: auto; border-bottom: 0; padding-top: .15em; padding-bottom: .15em; }
+  table.bh-settings table.bh-presets tr { border-bottom: 1px solid var(--bh-line); padding: .3em 0; }
+  table.bh-settings table.bh-presets .bh-num { width: auto; white-space: normal; }
+  table.bh-settings table.bh-presets td:nth-of-type(1)::before { content: "Stream limit: "; opacity: .8; }
+  table.bh-settings table.bh-presets td:nth-of-type(2)::before { content: "PHP workers: "; opacity: .8; }
 }

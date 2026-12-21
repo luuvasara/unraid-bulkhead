@@ -38,6 +38,24 @@ cfg 'OOM_MODE="off"'; php "$CLI" reload >/dev/null
 ok 'waitfor "[ -z \"\$(oomd_pids)\" ]"' 'OOM_MODE=off stops the killer'
 cfg 'OOM_MODE="observe"'; php "$CLI" reload >/dev/null
 ok 'waitfor "[ -n \"\$(oomd_pids)\" ]"' 'observe again starts it'
+# Web GUI request limits through the daemon: off leaves no trace; switched on with no web server running it waits and
+# writes nothing (the apply path itself runs in unit.php, with stub programs)
+mkdir -p "$R/etc/nginx" "$R/etc/php-fpm.d"
+printf 'http {\n    auth_request /auth-request.php;\n    include /etc/nginx/conf.d/servers.conf;\n}\n' >"$R/etc/nginx/nginx.conf"
+printf '[www]\npm.max_children = 50\n' >"$R/etc/php-fpm.d/www.conf"
+# shellcheck disable=SC2034  # read inside the ok() strings
+sum=$(cat "$R/etc/nginx/nginx.conf" "$R/etc/php-fpm.d/www.conf" | md5sum)
+WL=$R/var/lib/unraid-bulkhead/webgui-limits.json
+# shellcheck disable=SC2329  # called inside the ok() strings
+wl_status() { [ -s "$WL" ] && php -r 'echo json_decode((string)file_get_contents($argv[1]), true)["status"] ?? "";' "$WL"; }
+ok '[ ! -e "$WL" ] && grep -q "WEBGUI_LIMITS=off" <(php "$CLI" status)' 'limits off (the default): no state file, status says off'
+cfg 'WEBGUI_LIMITS="household"'; php "$CLI" reload >/dev/null
+ok 'waitfor "[ \"\$(wl_status)\" = waiting ]"' 'limits on, no web server running: the daemon waits'
+ok '[ "$(cat "$R/etc/nginx/nginx.conf" "$R/etc/php-fpm.d/www.conf" | md5sum)" = "$sum" ]' 'while it waits, neither file is changed'
+ok 'grep -q "^web GUI request limits: Not applied yet" <(php "$CLI" status)' 'status says the limits are not applied yet'
+cfg 'OOM_MODE="observe"'; php "$CLI" reload >/dev/null
+ok 'waitfor "[ \"\$(wl_status)\" = off ]"' 'limits off again: the daemon records off'
+ok '[ "$(cat "$R/etc/nginx/nginx.conf" "$R/etc/php-fpm.d/www.conf" | md5sum)" = "$sum" ]' 'and both files are as they were'
 p=$(oomd_pids); kill -9 "$p"
 ok 'waitfor "[ -n \"\$(oomd_pids)\" ] && [ \"\$(oomd_pids)\" != \"$p\" ]"' 'a killer that dies is started again'
 out=$(php "$CLI" stop 2>&1); rc=$?
