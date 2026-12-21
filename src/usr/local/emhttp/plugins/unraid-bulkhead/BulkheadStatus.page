@@ -14,6 +14,9 @@ $view = ['running' => $d['running'], 'oomd' => $d['oomd'], 'cfg' => $d['cfg'], '
   'plan' => ['docker' => $d['plan']['docker'] ?? null, 'protect' => $d['plan']['protect'] ?? null,
              'containers' => count($d['plan']['containers'] ?? []), 'plugins' => count($d['plan']['plugins'] ?? []),
              'held' => count(array_filter(array_merge($d['plan']['containers'] ?? [], $d['plan']['plugins'] ?? []), fn($r) => $r['state'] === 'held'))]];
+/* php-fpm's own counters, asked from inside the pool: this page is already running in one of its workers */
+$fpm = function_exists('fpm_get_status') ? @fpm_get_status() : null;
+$view['webgui'] = bh_webgui_view(is_array($fpm) ? $fpm : null);
 ?>
 <link rel="stylesheet" href="/plugins/unraid-bulkhead/assets/bulkhead.css?v=<?=$bh_v?>">
 <div id="bh-status" class="bh-app">
@@ -25,6 +28,9 @@ $view = ['running' => $d['running'], 'oomd' => $d['oomd'], 'cfg' => $d['cfg'], '
   <h3 class="bh-h">Assessments</h3>
   <p class="bh-hint">Each line says what Bulkhead found, why, and where the number comes from. Worst first.</p>
   <ul class="bh-assess" id="bh-status-assess"></ul>
+  <h3 class="bh-h">Web GUI workers</h3>
+  <p class="bh-hint">Every web GUI request, also for an icon or a style sheet, needs a PHP worker (a php-fpm process) for its login check. Unraid lets a fixed number run at once; requests over that number wait. A short burst (one tab reloading) is harmless. Workers that stay busy while requests wait is what makes the GUI hang.</p>
+  <table class="bh-table bh-facts" id="bh-status-webgui"><caption class="bh-sr">Web GUI workers: one fact per row with its source</caption><thead><tr><th scope="col">Fact</th><th scope="col">Value</th><th scope="col">Source</th></tr></thead><tbody></tbody></table>
   <h3 class="bh-h">Protected set</h3>
   <p class="bh-hint">The processes that keep the server reachable: SSH, the web GUI (emhttpd, nginx, php-fpm), the Unraid API and the system log. In enforce, they share a reserve the kernel does not reclaim (memory.min); nginx's workers join their master; the php-fpm master is not moved, because its workers would be born in the group. Bulkhead's OOM killer never takes them; php-fpm and nginx workers are killable, judged together as one pool, and their master starts new ones.</p>
   <table class="bh-table" id="bh-status-protect"><thead><tr><th>Process</th><th>Pid</th><th>RSS</th><th>cgroup</th><th>oom_score_adj</th><th>State</th></tr></thead><tbody></tbody></table>

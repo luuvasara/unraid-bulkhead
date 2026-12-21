@@ -109,7 +109,11 @@ foreach (['foo', 'bar', 'dynamix.x', 'unRAIDServer', 'unraid-bulkhead', 'mydaemo
 put('/boot/config/plugins/bar/bar-1.0-x86_64-1.txz', 'x');
 put('/var/log/packages/bar-1.0-x86_64-1', "PACKAGE NAME: bar\nFILE LIST:\n./\nusr/\nusr/local/sbin/\nusr/local/sbin/bard\ninstall/doinst.sh\n");
 
+/* command lines are read through the shipped reader (bulkhead-procread) */
+@mkdir("$R/usr/local/sbin", 0755, true);
+ok(@symlink("$HERE/src/usr/local/sbin/bulkhead-procread", "$R/usr/local/sbin/bulkhead-procread"), 'the reader program is in the test tree');
 $P = bh_procs();
+ok($P[600]['noargv'] === '' && ($P[600]['argv'][2] ?? '') === '--secret-arg' && $P[1]['argv'] === ['init'], 'procs: command lines arrive through the timed reader, whole');
 ok(!isset($P[2]), 'kernel threads are skipped');
 ok($P[600]['rss'] === 4000 * 4096 && $P[100]['ppid'] === 1 && $P[800]['cg'] === "/docker/$ID", 'procs: rss, ppid and cgroup read');
 ok(bh_protect_role($P[970]) === null && bh_protect_role($P[971]) === null && bh_protect_role($P[972]) === null && bh_protect_role($P[975]) === null && bh_protect_role($P[976]) === null && bh_protect_role($P[977]) === null, 'look-alikes are not protected: container nginx, sshd from /tmp, non-root nginx, API path as argv[2], emhttpd in a container cgroup, nginx in another mount namespace');
@@ -235,6 +239,7 @@ $as = bh_assessments($cfg, $plan, []);
 ok((bool)array_filter($as, fn($a) => strpos($a['text'], 'PSI') !== false) && (bool)array_filter($as, fn($a) => strpos($a['text'], 'Observe mode') !== false), 'assessments: PSI note and observe note');
 ok(!array_filter($as, fn($a) => !isset($a['lvl'], $a['text'], $a['cause'], $a['source'])), 'every assessment has level, text, cause and source');
 $fpA = array_values(array_filter($as, fn($a) => strpos($a['text'], 'Web GUI PHP workers') !== false));
+ok(strpos($fpA[0]['text'] ?? '', 'RSS') === false && strpos($fpA[0]['text'] ?? '', 'memory not measured in the last 3 min') !== false, 'assessments: the PHP worker line no longer sums RSS; without a measurement it says so');
 ok(count($fpA) === 1 && strpos($fpA[0]['text'], ' of 50 (pm.max_children)') !== false && $fpA[0]['lvl'] === 'info', 'assessments: the PHP worker line, info while far from max_children: ' . ($fpA[0]['text'] ?? ''));
 $planF = $plan; $planF['protect']['php_fpm'] = ['workers' => 45, 'max' => 50, 'rss' => 2 << 30];
 $fpB = array_values(array_filter(bh_assessments($cfg, $planF, []), fn($a) => strpos($a['text'], 'Web GUI PHP workers') !== false));
@@ -524,5 +529,265 @@ ok(in_array('/usr/sbin/php-fpm|ppid=1', $idn, true) && in_array('/usr/sbin/nginx
 ok($pool === ['/usr/sbin/php-fpm|ppid=1', '/usr/sbin/nginx|ppid=1'], 'pool: oomd judges php-fpm and nginx workers as pools: ' . implode(';', $pool));
 ok($prot === 'plex' && in_array('/machine', $a, true) && !in_array('--protect-cmd', $a, true), 'oomd --protect carries only the names the user listed; VMs by cgroup');
 
+/* ---- 2026.12.21a: reads that can hang, and the Web GUI workers block ---- */
+/* a FIFO nobody writes to stands in for /proc/PID/cmdline of a process stuck in the kernel: the read never returns */
+function stuck(int $pid, string $comm, string $exe, string $cg, int $ppid = 1): void {
+  global $R;
+  $f = array_fill(0, 40, '0'); $f[0] = 'D'; $f[1] = (string)$ppid; $f[19] = '5000'; $f[21] = '1000';
+  put("/proc/$pid/stat", "$pid ($comm) " . implode(' ', $f) . "\n");
+  put("/proc/$pid/cgroup", "0::$cg\n"); put("/proc/$pid/oom_score_adj", "0\n");
+  @symlink($exe, "$R/proc/$pid/exe");
+  put("/proc/$pid/status", "Name:\t$comm\nUid:\t0\t0\t0\t0\n");
+  @mkdir("$R/proc/$pid/ns", 0755, true); @symlink('mnt:[1]', "$R/proc/$pid/ns/mnt");
+  posix_mkfifo("$R/proc/$pid/cmdline", 0644);
+}
+$unread = function (int $pid) use ($R): string { $c = get("/proc/$pid/cmdline"); unlink("$R/proc/$pid/cmdline"); posix_mkfifo("$R/proc/$pid/cmdline", 0644); return $c; };
+$mem = &bh_scan_memory();
+$mem = ['argv' => [], 'skipped' => [], 'unk' => []];
+$PW = bh_procs();
+ok(count($mem['argv']) === count($PW) && $mem['argv'][500][0] === $PW[500]['start'] && $mem['skipped'] === [], 'control: a scan with every command line readable remembers each one with its start time (' . count($PW) . ' processes)');
+/* three processes that were read before stop answering: the API (a role by argv), the mover's bash, a plugin daemon */
+$saved = [];
+foreach ([500, 960, 600] as $x) $saved[$x] = $unread($x);
+/* and five that were never read, plus a readable child of one of them */
+stuck(985, 'php', '/usr/bin/php', '/');
+stuck(986, 'bash', '/bin/bash', '/');
+stuck(987, 'node', '/usr/local/bin/node', '/' . BH_PROTECT_GROUP);
+stuck(988, 'sshd', '/usr/sbin/sshd', '/');
+stuck(989, 'bard', '/usr/local/sbin/bard', '/');
+stuck(984, 'rsync', '/usr/bin/rsync', '/', 986); unlink("$R/proc/984/cmdline"); put('/proc/984/cmdline', "rsync\0");
+$scan = function () { $t0 = microtime(true); $r = bh_procs(); return [$r, microtime(true) - $t0]; };
+[$S1, $took1] = $scan();
+ok($took1 >= 2.5 && $took1 < 4.5, sprintf('worst case: eight command lines never answer, the scan costs %.1f s: it waits for at most %d reads of 1 s and leaves the rest unread', $took1, BH_SCAN_TIMEOUTS));
+ok($S1[500]['noargv'] === '' && $S1[500]['argv_kept'] === 'timeout' && bh_protect_role($S1[500], $S1) === 'unraid-api', 'a protected process (the API, known by its arguments) that stops answering keeps its role: the command line read earlier is used');
+ok(bh_never_tree($S1[960], $S1) && bh_never_tree($S1[962], $S1) && bh_plugin_of($S1[600], bh_plugin_map(), [], $S1) === 'foo', 'so do the mover with what it started (exemption kept) and a plugin daemon (plugin kept)');
+ok($S1[962]['argv_kept'] === 'timeout' && ($S1[962]['argv'][1] ?? '') === '/opt/mydaemon/copy.py' && isset($mem['skipped'][962]), 'a healthy process left unread because the scan had used its waits keeps its command line too, and is noted for the next scan');
+ok($S1[984]['noargv'] === 'timeout' && bh_unknown($S1[984]) && isset($mem['skipped'][984], $mem['skipped'][989]), 'a new process left unread for the same reason is unknown in this scan, and noted');
+[$S2, $took2] = $scan();
+ok($S2[984]['noargv'] === '' && $S2[984]['argv'] === ['rsync'] && $S2[962]['argv_kept'] === '', 'the next scan reads the noted ones first: the new process and the healthy one are read');
+ok($took2 >= 2.5 && $took2 < 4.5 && isset($mem['skipped'][988], $mem['skipped'][989]) && !isset($mem['skipped'][985]), sprintf('that scan again waits for 3 reads only (%.1f s) and notes the two it did not get to', $took2));
+[$S3, $took3] = $scan();
+$mem['unk'] = [];   // the count of unread scans starts over: the checks below are about a process in its first scans
+[$PS, $took4] = $scan();
+ok($took3 >= 1.5 && $took3 < 3.5 && $took4 < 1.0 && $mem['skipped'] === [], sprintf('third scan: the last two are waited for (%.1f s); from then on the reader refuses the stuck pids at once and a scan costs %.1f s with nothing left unread', $took3, $took4));
+ok($PS[985]['noargv'] === 'timeout' && $PS[985]['argv'] === [] && $PS[600]['argv_kept'] === 'timeout' && $PS[100]['noargv'] === '' && $PS[100]['argv_kept'] === '', 'the result marks never-read (noargv), remembered (argv_kept) and read processes apart');
+/* never read: nothing is done with them in either direction */
+ok(bh_protect_role($PS[985], $PS) === null && bh_protect_role($PS[987], $PS) === null && bh_protect_role($PS[988], $PS) === 'sshd', 'never read: no role that needs an argument (an unread node is not the API); a role by program file and parent alone (sshd) stands');
+ok(bh_plugin_of($PS[985], bh_plugin_map(), [], $PS) === null && bh_plugin_of($PS[989], bh_plugin_map(), [], $PS) === null, 'never read: counted to no plugin, so not moved into a plugin group (also a program file a plugin owns)');
+/* the mover exemption for a never-read bash needs a second sign, none from the command line */
+ok(!bh_never_tree($PS[986], $PS) && !bh_never_tree($PS[984], $PS), 'a never-read bash is not the mover on its program file alone, and its child gets no exemption from it');
+put('/var/run/mover.pid', "986\n");
+ok(bh_never_tree($PS[986], $PS) && !bh_never_tree($PS[984], $PS), 'second sign: Unraid\'s mover pid file names it: it is exempt while it is unknown; its child inherits nothing from an unknown parent');
+put('/var/run/mover.pid', "985\n");
+ok(!bh_never_tree($PS[986], $PS), 'control: a pid file naming another process is no sign for this one');
+$PM2 = $PS; $PM2[982] = ['pid' => 982, 'ppid' => 986, 'exe' => '/usr/libexec/unraid/move', 'cg' => '/', 'uid' => [0, 0], 'mnt' => $PS[986]['mnt'], 'argv' => [], 'comm' => 'move', 'start' => '1', 'rss' => 0, 'noargv' => '', 'argv_kept' => ''];
+unlink("$R/var/run/mover.pid");
+ok(bh_never_tree($PM2[986], $PM2) && !bh_never_tree($PM2[984], $PM2), 'second sign: one of its children runs /usr/libexec/unraid/move (again for itself only)');
+$PM2[986]['uid'] = [1000, 1000];
+ok(!bh_never_tree($PM2[986], $PM2), 'not as another user than root');
+put('/var/run/mover.pid', "986\n");
+ok(!bh_never_tree($PS[984], $PS) && bh_plugin_of($PS[984], bh_plugin_map(), bh_patterns('r=^rsync'), $PS) === 'r' && !bh_never_tree($PS[989], $PS), 'a readable child of a never-read bash is judged by what can be read: a pattern still counts it to its plugin; a never-read program the mover does not run is no mover');
+$cfgS = $cfg; $cfgS['PROTECT_MODE'] = 'enforce';
+exec('rm -rf ' . escapeshellarg("$R/sys/fs/cgroup/" . BH_PROTECT_GROUP));   // Bulkhead makes the group itself in this scan, so it owns it
+$before = (string)bh_read(bh_p('/var/log/bulkhead.log'));
+$planS = bh_apply($cfgS, $caps, $PS);
+$logS = substr((string)bh_read(bh_p('/var/log/bulkhead.log')), strlen($before));
+ok(strpos($logS, '(pid 402) back to /') !== false, 'control: this scan does move a process with a known command line out of the protected group');
+ok(strpos($logS, 'pid 987') === false, 'a never-read process in the protected group is not moved out (and not in)');
+$inSet = fn(int $x) => (bool)array_filter($planS['protect']['procs'], fn($r) => $r['pid'] === $x);
+ok(!$inSet(985) && !$inSet(986) && !$inSet(987) && !$inSet(989), 'never-read processes are not counted in the protected set');
+ok($inSet(500) && $inSet(988), 'the API with its remembered command line is in the protected set, and so is the sshd known by its program file');
+ok(!array_filter($planS['plugins'], fn($r) => $r['name'] === 'bar' && $r['procs'] > 1) && (bool)array_filter($planS['plugins'], fn($r) => $r['name'] === 'foo'), 'plugins: the remembered daemon still counts to foo, the never-read bard is not added to bar');
+ok(count($planS['protect']['unreadable']) === 8 && $planS['protect']['unreadable_n'] === 8 && $planS['protect']['unreadable_kept'] === 3, 'the plan lists the eight unreadable processes, three of them with a remembered command line');
+$asS = array_values(array_filter(bh_assessments($cfgS, $planS, []), fn($a) => strpos($a['text'], 'not answer when the command line is read') !== false));
+ok(count($asS) === 1 && $asS[0]['lvl'] === 'watch' && strpos($asS[0]['text'], 'Unreadable (timeout): 8 processes do') === 0 && strpos($asS[0]['text'], 'For 3 Bulkhead uses') !== false && strpos($asS[0]['text'], '5 were never read') !== false && strpos($asS[0]['source'], 'bulkhead-procread') !== false, 'assessments: a watch line with the count and the source: ' . ($asS[0]['text'] ?? ''));
+/* the time box: after BH_UNKNOWN_SCANS scans in a row without an answer a never-read process is no longer left alone */
+[$A2] = $scan();
+[$A3] = $scan();
+ok(bh_unknown($A2[985]) && bh_unknown($A2[986]) && empty($A2[985]['noargv_old']), 'second scan in a row without an answer: still unknown, still left alone');
+ok(!bh_unknown($A3[985]) && !bh_unknown($A3[987]) && $A3[985]['noargv'] === 'timeout' && !empty($A3[985]['noargv_old']), 'third scan in a row (' . BH_UNKNOWN_SCANS . '): no longer unknown, marked old');
+ok(bh_protect_role($A3[987], $A3) === null && bh_protect_role($A3[985], $A3) === null && bh_protect_role($A3[988], $A3) === 'sshd', 'old: still no role that needs an argument; the role by program file and parent stands');
+ok(!bh_never_tree($A3[986], $A3) && !bh_never_tree($A3[984], $A3), 'old: the mover exemption has aged out, also with the pid file naming it (' . trim((string)get('/var/run/mover.pid')) . ')');
+ok($A3[500]['argv_kept'] === 'timeout' && bh_protect_role($A3[500], $A3) === 'unraid-api' && bh_never_tree($A3[962], $A3), 'control: processes with a remembered command line do not age: the API and the mover tree keep their role');
+$before = (string)bh_read(bh_p('/var/log/bulkhead.log'));
+$planA = bh_apply($cfgS, $caps, $A3);
+$logA = substr((string)bh_read(bh_p('/var/log/bulkhead.log')), strlen($before));
+ok(strpos($logA, '(pid 987) back to /') !== false, 'old: the never-read node in the protected group is moved out like any process without a role');
+ok(($planA['protect']['unreadable_old'] ?? 0) === 5 && $planA['protect']['unreadable_kept'] === 3 && $planA['protect']['unreadable_n'] === 8, 'the plan counts them apart: 5 old, 3 remembered, 8 in all');
+$asA = array_values(array_filter(bh_assessments($cfgS, $planA, []), fn($a) => strpos($a['text'], 'not answer when the command line is read') !== false));
+ok(count($asA) === 1 && strpos($asA[0]['text'], '5 have not answered for 3 scans or more') !== false && strpos($asA[0]['text'], 'never read:') === false, 'assessments name the old ones and what follows for them: ' . substr($asA[0]['text'] ?? '', 0, 400));
+/* an answer in between starts the count over */
+$c989 = "$R/proc/989/cmdline"; unlink($c989); put('/proc/989/cmdline', "bard\0");
+bh_slow_read(0, '', true);   // a new reader: the old one refuses the pids it knows as stuck
+for ($i = 0; $i < 4; $i++) { [$A4] = $scan(); if ($A4[989]['noargv'] === '') break; }   // a scan waits for 3 stuck reads, then leaves the rest for the next one
+unlink($c989); posix_mkfifo($c989, 0644);
+[$A5] = $scan();
+ok($A4[989]['noargv'] === '' && $A5[989]['argv_kept'] === 'timeout' && !isset($mem['unk'][989]), 'a process that answered once is remembered from then on and is not counted as unread');
+unlink("$R/var/run/mover.pid");
+/* the pid of the API is taken by another process (other start time) that does not answer: nothing is inherited */
+$st500 = get('/proc/500/stat');
+put('/proc/500/stat', str_replace(' 1500 ', ' 777777 ', $st500));
+[$PR] = $scan();
+ok($PR[500]['start'] === '777777' && $PR[500]['noargv'] === 'timeout' && $PR[500]['argv'] === [] && bh_protect_role($PR[500], $PR) === null && !isset($mem['argv'][500]), 'a reused pid (same number, other start time) inherits no command line and no role: it is a never-read process, and the old entry is dropped');
+put('/proc/500/stat', $st500);
+foreach ($saved as $x => $c) { unlink("$R/proc/$x/cmdline"); put("/proc/$x/cmdline", $c); }
+foreach ([984, 985, 986, 987, 988, 989] as $x) exec('rm -rf ' . escapeshellarg("$R/proc/$x"));
+bh_slow_read(0, '', true);
+$PC = bh_procs();
+ok(!isset($mem['argv'][985], $mem['argv'][984]) && count($mem['argv']) === count($PC) && count($PC) <= BH_ARGV_CACHE && $PC[500]['argv_kept'] === '' && bh_protect_role($PC[500], $PC) === 'unraid-api', 'entries of processes that are gone are dropped at the next scan (' . count($mem['argv']) . ' remembered, cap ' . BH_ARGV_CACHE . '); the API is read again');
+bh_apply($cfg, $caps);   // the plan on disk is the normal one again
+/* no reader program: nothing is read directly; what was read before is remembered, the rest is left alone */
+bh_slow_read(0, '', true);
+stuck(983, 'node', '/usr/local/bin/node', '/'); unlink("$R/proc/983/cmdline"); put('/proc/983/cmdline', "node /usr/local/unraid-api/dist/main.js\0");
+rename("$R/usr/local/sbin/bulkhead-procread", "$R/usr/local/sbin/bulkhead-procread.off");
+$PN = bh_procs();
+ok($PN[983]['noargv'] === 'nohelper' && $PN[983]['argv'] === [] && bh_protect_role($PN[983], $PN) === null && bh_unknown($PN[983]), 'without the reader program no command line is read at all (never a direct read): a new process with the API\'s readable command line is unknown, not the API');
+ok($PN[600]['argv_kept'] === 'nohelper' && bh_plugin_of($PN[600], bh_plugin_map(), [], $PN) === 'foo' && bh_protect_role($PN[500], $PN) === 'unraid-api' && bh_never_tree($PN[962], $PN), 'no reader: processes read before keep role, plugin and the mover exemption from the remembered command line');
+ok(bh_protect_role($PN[100], $PN) === 'sshd' && bh_protect_role($PN[970], $PN) === null && bh_protect_role($PN[975], $PN) === null, 'no reader: sshd by program file keeps its role; the look-alikes stay unprotected');
+exec('rm -rf ' . escapeshellarg("$R/proc/983"));
+ok(bh_slow_read(600, 'cmdline')[0] === 'nohelper', 'and the next try waits 30 s');
+rename("$R/usr/local/sbin/bulkhead-procread.off", "$R/usr/local/sbin/bulkhead-procread");
+bh_slow_read(0, '', true);   // a close also ends the 30 s wait
+ok(bh_slow_read(600, 'cmdline')[0] === 'ok', 'with the program back, reads work again');
+ok(bh_slow_read(600, 'nonsense')[0] === 'gone' && bh_slow_read(0, 'cmdline')[0] === 'gone', 'slow read: unknown kind or pid 0 is refused');
+
+/* ---- the Web GUI workers block ---- */
+/* the Web GUI workers sampler */
+put('/proc/sys/kernel/random/boot_id', "boot-a\n");
+put('/var/run/php-fpm.pid', "400\n");
+put('/etc/php-fpm.d/www.conf', "[www]\nlisten = /var/run/php-fpm.sock\npm = ondemand\npm.max_children = 4\n");
+$ssq = function (string $q) use ($R) {
+  put('/usr/sbin/ss', "#!/bin/sh\n[ \"\$1\" = -xl ] || exit 2\necho 'Netid State  Recv-Q Send-Q Local Address:Port Peer Address:Port'\necho 'u_str LISTEN 7 4096 /var/run/other.sock 11 * 0'\necho 'u_str LISTEN $q 4096 /var/run/php-fpm.sock 25050 * 0'\n");
+  chmod("$R/usr/sbin/ss", 0755);
+};
+$worker = function (int $pid, int $pssKb) use ($R) {
+  $f = array_fill(0, 40, '0'); $f[0] = 'S'; $f[1] = '400'; $f[19] = '5000'; $f[21] = '5000';
+  put("/proc/$pid/stat", "$pid (php-fpm) " . implode(' ', $f) . "\n");
+  @symlink('/usr/sbin/php-fpm', "$R/proc/$pid/exe");
+  put("/proc/$pid/smaps_rollup", "00400000-7ffe [rollup]\nRss:  20000 kB\nPss:  $pssKb kB\nPss_Dirty: 1 kB\n");
+};
+put('/proc/401/smaps_rollup', "Rss: 19000 kB\nPss: 4000 kB\n"); put('/proc/403/smaps_rollup', "Rss: 19000 kB\nPss: 6000 kB\n");
+put('/var/log/syslog.1', "Dec 20 03:00:01 Tower php-fpm[400]: [WARNING] [pool www] server reached max_children setting (4), consider raising it\nDec 20 03:00:02 Tower other: max_children mentioned by something else\n");
+put('/var/log/syslog.2.gz', 'x');
+put('/var/log/syslog', "Dec 21 04:46:02 Tower php-fpm[400]: [WARNING] [pool www] server reached max_children setting (4), consider raising it\nDec 21 04:47:00 Tower half a li");
+@unlink(bh_state('webgui.json'));
+$ssq('0');
+$T = 1700000000;
+ok(bh_webgui_view(null, $T)['state'] === 'nodata', 'web GUI workers: no samples yet is said, not shown as zeros');
+$s = bh_webgui_sample($T);
+ok($s['master'] === 400 && $s['workers'] === 2 && $s['limit'] === 4 && $s['queue'] === 0 && $s['peak'] === 2, 'sample: master from the pid file, its 2 workers, limit 4, queue 0 (the other socket\'s 7 is not taken)');
+ok($s['pss']['n'] === 2 && $s['pss']['avg'] === 5000 * 1024 && $s['pss']['max'] === 6000 * 1024 && $s['pss']['total'] === 10000 * 1024 && $s['pss_max_seen'] === 6000 * 1024, 'sample: PSS per worker (4000 and 6000 kB), not RSS (19000 kB)');
+ok($s['log']['count'] === 2 && $s['log']['last'] === 'Dec 21 04:46:02' && $s['log']['skipped'] === 1, 'log: 1 line in the rotated copy + 1 in syslog, the look-alike line and the half-written line not counted, the .gz copy reported as not read');
+file_put_contents("$R/var/log/syslog", "ne\nDec 21 04:50:00 Tower php-fpm[400]: [WARNING] [pool www] server reached max_children setting (4), consider raising it\n", FILE_APPEND);
+$s = bh_webgui_sample($T + 5, true);
+ok($s['log']['count'] === 3 && $s['log']['last'] === 'Dec 21 04:50:00', 'log: the next pass counts only what was added: ' . $s['log']['count']);
+/* rotation: the old file keeps its identity under a new name; its unread rest and the new file are both counted */
+file_put_contents("$R/var/log/syslog", "Dec 21 04:55:00 Tower php-fpm[400]: [WARNING] [pool www] server reached max_children setting (4), consider raising it\n", FILE_APPEND);
+rename("$R/var/log/syslog.1", "$R/var/log/syslog.3"); rename("$R/var/log/syslog", "$R/var/log/syslog.1");
+put('/var/log/syslog', "Dec 21 05:00:00 Tower php-fpm[400]: [WARNING] [pool www] server reached max_children setting (4), consider raising it\n");
+$s = bh_webgui_sample($T + 10, true);
+ok($s['log']['count'] === 5 && $s['log']['last'] === 'Dec 21 05:00:00', 'log: after a rotation the rest of the old file and the new file are counted once each: ' . $s['log']['count']);
+/* two rotations between passes (the daemon was stopped for a while): the copy in between is counted too */
+file_put_contents("$R/var/log/syslog", "Dec 21 05:01:00 Tower php-fpm[400]: [WARNING] [pool www] server reached max_children setting (4), consider raising it\n", FILE_APPEND);
+rename("$R/var/log/syslog.3", "$R/var/log/syslog.5"); rename("$R/var/log/syslog.1", "$R/var/log/syslog.3"); rename("$R/var/log/syslog", "$R/var/log/syslog.2");
+put('/var/log/syslog.1', "Dec 21 05:02:00 Tower php-fpm[400]: [WARNING] [pool www] server reached max_children setting (4), consider raising it\n");
+put('/var/log/syslog', "Dec 21 05:03:00 Tower php-fpm[400]: [WARNING] [pool www] server reached max_children setting (4), consider raising it\n");
+$s = bh_webgui_sample($T + 11, true);
+ok($s['log']['count'] === 8 && $s['log']['last'] === 'Dec 21 05:03:00', 'log: after two rotations the rest of the old file, the copy rotated in between and the new file are counted once each: ' . $s['log']['count']);
+/* a burst: the limit reached, requests wait for two samples, then it drains */
+$worker(410, 9000); $worker(411, 5000);
+$ssq('3');
+$s = bh_webgui_sample($T + 15);
+ok($s['workers'] === 4 && $s['at_limit'] === 1 && $s['ep'] !== null && $s['ep']['reached'] && $s['queue'] === 3 && !$s['held'], 'burst: 4 of 4 workers and 3 waiting opens an episode');
+$v = bh_webgui_view(null, $T + 16);
+$row = fn(array $v, string $label) => array_values(array_filter($v['rows'], fn($r) => $r[0] === $label))[0] ?? null;
+ok($v['state'] === 'burst' && strpos($row($v, 'Burst or held')[1], 'burst: the limit was reached, going on for') === 0, 'view: a burst in progress: ' . $row($v, 'Burst or held')[1]);
+$s = bh_webgui_sample($T + 20);
+$ssq('0');
+$s = bh_webgui_sample($T + 25);
+exec('rm -rf ' . escapeshellarg("$R/proc/410") . ' ' . escapeshellarg("$R/proc/411"));
+$s = bh_webgui_sample($T + 30, true);
+ok($s['ep'] === null && $s['last_ep']['start'] === $T + 15 && $s['last_ep']['end'] === $T + 30 && $s['last_ep']['wait_s'] === 5 && $s['episodes'] === 1 && $s['held_episodes'] === 0, 'burst: closed when the workers are below the limit and nothing waits; requests waited 5 s in a row');
+ok($s['peak'] === 4 && $s['peak_t'] === $T + 15 && $s['queue_max'] === 3 && $s['at_limit'] === 3 && $s['pss_max_seen'] === 6000 * 1024, 'peak 4, most waiting 3, 3 samples at the limit; the 9000 kB worker ended before a memory pass, so it is not in "largest seen"');
+$v = bh_webgui_view(['max-children-reached' => 2, 'start-time' => $T - 3600, 'listen-queue' => 99], $T + 31);
+ok($v['state'] === 'none' && strpos($row($v, 'Burst or held')[1], 'now: neither. Last time: burst: the limit was reached, drained in 15 s') === 0, 'view: afterwards the last episode is told as a burst: ' . $row($v, 'Burst or held')[1]);
+ok($row($v, 'Limit')[1] === '4 workers' && strpos($row($v, 'Limit')[2], '/etc/php-fpm.d/www.conf') !== false && strpos($row($v, 'Limit reached, counted by php-fpm')[1], '2 times since php-fpm started') === 0, 'view: limit with its file; php-fpm\'s own count when the page passes it');
+ok(strpos(json_encode($v), '99') === false, 'view: php-fpm\'s listen-queue field is never shown (it read 0 with 32 requests waiting)');
+ok(!array_filter($v['rows'], fn($r) => count($r) !== 3 || trim((string)$r[2]) === '' || trim((string)$r[1]) === ''), 'view: every row has a value and names its source');
+ok(strpos($row($v, 'Memory per worker')[1], '4.9 MiB on average, largest 5.9 MiB (PSS') === 0 && $row($v, 'Memory of all workers')[1] === '9.8 MiB', 'view: memory per worker and in all, as PSS: ' . $row($v, 'Memory per worker')[1]);
+$hi = $row($v, 'Highest limit the memory allows');
+ok($hi !== null && preg_match('/^about ([\d,]+) workers: 2 now \+ ([\d,]+) more = \(.* available.*\) \/ 5\.9 MiB per worker$/', $hi[1], $mm) === 1 && (int)str_replace(',', '', $mm[1]) === 2 + (int)str_replace(',', '', $mm[2]), 'view: highest limit the memory allows, with both inputs: ' . ($hi[1] ?? ''));
+/* held: requests wait on every sample for 60 s, below the limit too (the measured saturation case) */
+$ssq('32');
+for ($i = 0; $i <= 14; $i++) $s = bh_webgui_sample($T + 100 + 5 * $i);
+ok($s['held'] === true && $s['ep']['reached'] === false && $s['ep']['wait_s'] === 70 && $s['queue_max'] === 32, 'held: 32 waiting on 15 samples in a row (70 s) with 2 of 4 workers');
+$v = bh_webgui_view(null, $T + 171);
+ok($v['state'] === 'held' && strpos($row($v, 'Burst or held')[1], 'held: requests waited below the limit, going on for') === 0, 'view: held is named: ' . $row($v, 'Burst or held')[1]);
+$vOld = bh_webgui_view(null, $T + 771);
+ok($vOld['state'] === 'nodata' && strpos($row($vOld, 'Burst or held')[1], 'not known now: the last sample is 10 min') === 0 && strpos($row($vOld, 'Burst or held')[1], 'still going on after') !== false, 'view: an episode that was open at the last sample, seen 10 min later, is "not known now", never "neither": ' . $row($vOld, 'Burst or held')[1]);
+ok(strpos($row($vOld, 'Highest limit the memory allows')[1], 'not worked out: the worker count is 10 min old') === 0, 'view: no highest-limit estimate from an old worker count and memory read now');
+$sD = $s; $sD['held'] = false; $sD['wait_since'] = 0; $sD['queue'] = 0; $sD['pss']['n'] = 1; bh_write_json(bh_state('webgui.json'), $sD);
+$vD = bh_webgui_view(null, $T + 171);
+ok($vD['state'] === 'burst' && strpos($row($vD, 'Burst or held')[1], 'no request has been waiting that long right now') !== false, 'view: an open episode that was held but has nothing waiting now is not shown as held now');
+ok($row($vD, 'Memory of all workers') === null && strpos($row($vD, 'Memory of the measured workers')[1] ?? '', '(1 of 2 workers measured)') !== false, 'view: a total over fewer workers than ran says so');
+bh_write_json(bh_state('webgui.json'), $s);
+$planH = bh_apply($cfg, $caps);
+$asH = array_values(array_filter(bh_assessments($cfg, $planH, []), fn($a) => strpos($a['text'], 'have been waiting for a free PHP worker') !== false));
+ok(count($asH) === 0, 'assessments: a held state from an old sample (the clock is far past it) is not reported as now');
+$s['t'] = time(); $s['wait_since'] = time() - 90; bh_write_json(bh_state('webgui.json'), $s);
+$asH = array_values(array_filter(bh_assessments($cfg, $planH, []), fn($a) => strpos($a['text'], 'have been waiting for a free PHP worker') !== false));
+ok(count($asH) === 1 && $asH[0]['lvl'] === 'watch', 'assessments: a held pool is a watch line: ' . ($asH[0]['text'] ?? ''));
+$fpP = array_values(array_filter(bh_assessments($cfg, $planH, []), fn($a) => strpos($a['text'], 'Web GUI PHP workers') !== false));
+ok(strpos($fpP[0]['text'] ?? '', 'memory not measured in the last 3 min') !== false, 'assessments: a memory measurement older than 3 min is not shown beside the current worker count: ' . ($fpP[0]['text'] ?? ''));
+$sF = $s; $sF['pss']['t'] = time() - 20; bh_write_json(bh_state('webgui.json'), $sF);
+$fpP = array_values(array_filter(bh_assessments($cfg, $planH, []), fn($a) => strpos($a['text'], 'Web GUI PHP workers') !== false));
+ok(preg_match('/memory 9\.8 MiB for the 2 workers running at \d\d:\d\d:\d\d \(PSS/', $fpP[0]['text'] ?? '') === 1, 'assessments: the PHP worker line gives PSS with the number of workers measured and the time: ' . ($fpP[0]['text'] ?? ''));
+$sF['pss']['n'] = 1; bh_write_json(bh_state('webgui.json'), $sF);
+$fpP = array_values(array_filter(bh_assessments($cfg, $planH, []), fn($a) => strpos($a['text'], 'Web GUI PHP workers') !== false));
+ok(strpos($fpP[0]['text'] ?? '', 'for 1 of the 2 workers running at') !== false, 'assessments: a partial measurement is named as one');
+$sF['pss']['n'] = 2; $sF['workers'] = 41; bh_write_json(bh_state('webgui.json'), $sF);
+$fpP = array_values(array_filter(bh_assessments($cfg, $planH, []), fn($a) => strpos($a['text'], 'Web GUI PHP workers') !== false));
+ok(strpos($fpP[0]['text'] ?? '', 'Web GUI PHP workers: 41') === 0, 'assessments: the worker count is the one of the fresh sample, as in the block: ' . ($fpP[0]['text'] ?? ''));
+$sO = $sF; $sO['t'] = time() - 60; bh_write_json(bh_state('webgui.json'), $sO);
+$fpP = array_values(array_filter(bh_assessments($cfg, $planH, []), fn($a) => strpos($a['text'], 'Web GUI PHP workers') !== false));
+ok(count($fpP) === 1 && strpos($fpP[0]['text'], 'Web GUI PHP workers: 41') === false, 'control: a sample a minute old does not give the count: ' . ($fpP[0]['text'] ?? ''));
+$sF['boot'] = 'another-boot'; bh_write_json(bh_state('webgui.json'), $sF);
+$fpP = array_values(array_filter(bh_assessments($cfg, $planH, []), fn($a) => strpos($a['text'], 'Web GUI PHP workers') !== false));
+ok(strpos($fpP[0]['text'] ?? '', 'memory not measured in the last 3 min') !== false, 'assessments: a measurement from another boot is not used');
+ok(strpos($fpP[0]['text'] ?? '', 'Web GUI PHP workers: 41') === false, 'nor is its worker count');
+bh_write_json(bh_state('webgui.json'), $s);
+/* a gap in sampling ends the episode at the last sample; a new boot starts over */
+$s['t'] = $T + 170; bh_write_json(bh_state('webgui.json'), $s);
+$ssq('0');
+$s = bh_webgui_sample($T + 1000);
+ok($s['ep'] === null && $s['last_ep']['end'] === $T + 170 && $s['held_episodes'] === 1 && !$s['held'], 'a gap in sampling closes the episode at the last sample before it');
+ok(bh_webgui_view(null, $T + 2000)['rows'][0][0] === 'Last sample' && strpos(bh_webgui_view(null, $T + 2000)['rows'][0][1], 'old') !== false, 'view: old samples are called old');
+/* ss fails or hangs: not measured, said so, never 0 */
+put('/usr/sbin/ss', "#!/bin/sh\nexit 1\n");
+$s = bh_webgui_sample($T + 1005);
+ok($s['queue'] === null && $s['queue_err'] !== '' && strpos($row(bh_webgui_view(null, $T + 1006), 'Requests waiting now')[1], 'not measured: ') === 0, 'queue: a failing ss gives "not measured", not 0');
+put('/usr/sbin/ss', "#!/bin/sh\nexec sleep 30\n");
+$t0 = microtime(true); $r = bh_exec_timed([bh_p('/usr/sbin/ss'), '-xl'], 1.0); $took = microtime(true) - $t0;
+ok($r === null && $took < 3, sprintf('a program that does not finish is ended at its time limit (%.1f s)', $took));
+/* a worker whose smaps_rollup never answers */
+unlink("$R/proc/403/smaps_rollup"); posix_mkfifo("$R/proc/403/smaps_rollup", 0644);
+$ssq('0');
+$s = bh_webgui_sample($T + 1010, true);
+ok($s['pss']['n'] === 1 && $s['pss']['unread'] === 1 && $s['pss']['total'] === 4000 * 1024, 'memory: a worker that does not answer is counted as not read, the rest is measured');
+unlink("$R/proc/403/smaps_rollup"); put('/proc/403/smaps_rollup', "Rss: 19000 kB\nPss: 6000 kB\n");
+put('/proc/sys/kernel/random/boot_id', "boot-b\n");
+$s = bh_webgui_sample($T + 2000);
+ok($s['samples'] === 1 && $s['episodes'] === 0 && $s['peak'] === 2 && $s['log']['count'] === 8, 'a new boot starts the counters over (the log is read again from its files)');
+put('/var/run/php-fpm.pid', "971\n");   // a pid file that names something else: the master is found by program file and parent
+ok(bh_webgui_workers()[0] === 400, 'a pid file naming another process is not believed');
+put('/var/run/php-fpm.pid', "400\n");
+put('/etc/php-fpm.d/www.conf', "[www]\n;             pm.max_children      - the maximum number of children\npm = ondemand\npm.max_children = 50\n");
+
+/* a program that is not waited for after its time limit: later calls look at it without waiting, and with
+   BH_EXEC_PARKED still alive no further one is started */
+$t0 = microtime(true);
+for ($i = 0; $i < 3; $i++) bh_exec_timed(['/bin/sh', '-c', 'trap "" TERM; sleep 2'], 0.1);
+ok(microtime(true) - $t0 < 1.5, sprintf('three programs past their limit cost the caller %.1f s, not their run time', microtime(true) - $t0));
+ok(bh_exec_timed(['/bin/echo', 'x'], 1.0) === "x\n", 'control: a program that finishes gives its output');
 echo "$n checks, $fail failed\n";
 exit($fail ? 1 : 0);

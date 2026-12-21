@@ -156,6 +156,51 @@ ok '[ $rc = 2 ]' "no --mode is refused (rc=$rc)"
 "$B" --mode observe --min-pct 0 >/dev/null 2>&1; rc=$?
 ok '[ $rc = 2 ]' "out-of-range value is refused (rc=$rc)"
 ok '"$B" --version | grep -Eq "^bulkhead-oomd [0-9]{4}\.[0-9]{2}\.[0-9]{2}[a-z]?$"' 'version'
+# 2026.12.21a: /proc/PID/cmdline of a process stuck in the kernel never answers. A FIFO nobody writes to blocks a
+# read the same way. Each read gets --read-timeout-ms, and nothing waits for it for good. A process that was read
+# before keeps the answer it got then (same pid and start time); one that was never read is "unknown" where the answer
+# needs an argument: it is left alone (not the victim, no pool master), and the status file counts it.
+mkstuck() { rm -rf "${1:?}/${2:?}"; mkproc "$@"; rm -f "$1/$2/cmdline"; mkfifo "$1/$2/cmdline"; }   # rm first: mkproc would write into a FIFO left there and wait for good
+rm -rf "$P/spl"; printf 'MemTotal: 4194304 kB\nMemAvailable: 102400 kB\nShmem: 2048 kB\n' >"$P/meminfo"   # memory is short again, no ARC
+base=$(pick); ok '[[ $base =~ ^[0-9]+$ ]]' "control: the tree as it is has a victim (pid $base)"
+mkproc "$P" 810 node 800000 999 0 / "node|x.js" 1 0 "mnt:[1]" /usr/local/bin/node
+v=$(pick); ok '[ "$v" = 810 ]' "control: a host node with other arguments and the highest oom_score is the victim ($v)"
+mkstuck "$P" 810 node 800000 999 0 / "" 1 0 "mnt:[1]" /usr/local/bin/node
+t0=$(date +%s); s=$W/stuck; rm -rf "$s"; mkdir -p "$s"; run --state-dir "$s" --read-timeout-ms 300 >"$W/stuck.out" 2>&1; rc=$?; t1=$(date +%s)
+v=$(tail -n 1 "$s/kills.csv" 2>&1 | cut -d, -f3)
+ok '[ $rc = 0 ] && [ $((t1 - t0)) -le 5 ]' "a command line that never answers does not hang the killer (rc=$rc, $((t1 - t0)) s)"
+ok '[ "$v" = "$base" ]' "the same node, never read and not answering, is left alone: it may be the API, so it is not the victim ($v, as without it)"
+ok 'grep -Eq "^ident_unknown=[1-9]" "$s/oomd.status" && grep -qx "ident_cached=0" "$s/oomd.status"' "and the status file counts it as unknown: $(grep -h '^ident_' "$s/oomd.status" | tr '\n' ' ')"
+mkstuck "$P" 810 node 800000 999 0 / "" 1 0 "mnt:[1]" /sbin/init
+v=$(pick); ok '[ "$v" = "$base" ]' "control: an identity of the program file alone (/sbin/init) needs no command line and still protects ($v)"
+ok 'grep -Eq "^proc_read_timeouts=[1-9]" "$s/oomd.status" && grep -Eq "^proc_reads_waiting=[1-9]" "$s/oomd.status"' "the status file counts the reads that timed out: $(grep -h '^proc_read' "$s/oomd.status" | tr '\n' ' ')"
+rm -rf "${P:?}/810"
+mkstuck "$P" 811 hog 800000 999 0 / "" 1 0 "mnt:[1]" /bin/hog
+v=$(pick); ok '[ "$v" = 811 ]' "a stuck process whose program file matches no identity needs no command line: it stays a candidate ($v)"
+rm -rf "${P:?}/811"
+mkstuck "$P" 812 bash 500 10 0 / "" 1 0 "mnt:[1]" /bin/bash
+mkproc "$P" 813 rsync 900000 999 0 / rsync 812 0 "mnt:[1]" /usr/bin/rsync
+v=$(pick); ok '[ "$v" = 813 ]' "a never-read bash that does not answer gives its child nothing: the child is judged by what can be read and is the victim ($v)"
+mkstuck "$P" 812 hog 500 10 0 / "" 1 0 "mnt:[1]" /bin/hog
+v=$(pick); ok '[ "$v" = 813 ]' "control: under a stuck parent whose program no identity names, the same child is the victim ($v)"
+rm -rf "${P:?}/812"; mkproc "$P" 812 bash 500 10 0 / "" 1 0 "mnt:[1]" /bin/bash
+printf 'mover|/usr/local/emhttp/plugins/ca.mover.tuning/age_mover|' | tr '|' '\0' >"$W/mv.cmdline"; rm -f "$P/812/cmdline"; cp "$W/mv.cmdline" "$P/812/cmdline"
+v=$(pick); ok '[ "$v" = "$base" ]' "control: the same bash with the mover's readable command line protects its child ($v)"
+rm -rf "${P:?}/812"
+v=$(pick); ok '[ "$v" = 813 ]' "control: without that parent the same rsync is the victim ($v)"
+rm -rf "${P:?}/813"
+# the reader mode PHP uses: one request per line, an answer per request, a time limit per read
+RP=$W/rproc; mkdir -p "$RP/11" "$RP/12"
+printf 'a\0b c\0' >"$RP/11/cmdline"; printf 'Rss: 5 kB\nPss: 3 kB\n' >"$RP/11/smaps_rollup"; mkfifo "$RP/12/cmdline"
+t0=$(date +%s)
+printf '11 c\n11 s\n12 c\n12 c\n13 c\n11 c\nbad\n11 x\n' | "$B" --proc-reader --proc-root "$RP" --read-timeout-ms 300 >"$W/reader.out" 2>"$W/reader.err"; rc=$?
+t1=$(date +%s)
+printf 'OK 6\na\0b c\0OK 20\nRss: 5 kB\nPss: 3 kB\nTIMEOUT\nTIMEOUT\nERR\nOK 6\na\0b c\0ERR\nERR\n' >"$W/reader.want"
+ok '[ $rc = 0 ] && cmp -s "$W/reader.out" "$W/reader.want"' "reader: data with its length, TIMEOUT for a read that never answers (and at once for the same pid again), ERR for a missing pid or a bad request; later requests still answered (rc=$rc)"
+ok '[ $((t1 - t0)) -le 3 ]' "reader: ends at end of input although one read is still waiting ($((t1 - t0)) s)"
+"$B" --proc-reader --mode observe >/dev/null 2>&1; rc=$?
+ok '[ $rc = 2 ]' "--proc-reader with --mode is refused (rc=$rc)"
+ok 'cmp -s "$B" "$(dirname "$B")/bulkhead-procread"' 'bulkhead-procread is the same program as bulkhead-oomd'
 # enforce kill path (2026-12-16): the pid chosen by the scan is read again after pidfd_open, and a process that is no
 # longer the one chosen (other start time, so the pid ended and was reused, or another cgroup) is never signalled.
 # The source is built with -DOOMD_TEST, which only adds a command run between scan and kill and allows enforce with a
@@ -198,6 +243,50 @@ if gcc -O1 -Wall -Wextra -Werror -DOOMD_TEST -DVERSION='"test"' -o "$TB" "$HERE/
   }
   r=$(pt ''); ok '[ "$r" = "alive killed killed" ]' "control: a chosen pool loses both workers, the master stays ($r)"
   r=$(pt "echo -1000 >@W2/oom_score_adj"); ok '[ "$r" = "alive killed alive" ]' "a pool worker that became protected after the scan is not signalled ($r)"
+  # 2026.12.21a, remembered answers: two scans in one process (OOMD_TEST_SCANS=1), a command run between them
+  two() {   # hook-command: prints "victim1 victim2", leaves the status file in $W/two
+    local s=$W/two; rm -rf "$s"; mkdir -p "$s"
+    OOMD_TEST_SCANS=1 OOMD_TEST_RESCAN=$1 "$TB" --mode observe --proc-root "$P" --state-dir "$s" --sustain 0 --once --read-timeout-ms 300 \
+      --protect-cgroup /machine --protect-ident "$IDENTS" --protect-tree "$TREE" >"$W/two.out" 2>&1
+    cut -d, -f3 "$s/kills.csv" | tail -n 2 | tr '\n' ' '
+  }
+  st() { grep -h '^ident_' "$W/two/oomd.status" | tr '\n' ' '; }
+  fifo="rm -f $P/810/cmdline && mkfifo $P/810/cmdline"
+  mk810() { rm -rf "${P:?}/810"; mkproc "$P" 810 node 800000 999 0 / "$1" 1 0 "mnt:[1]" /usr/local/bin/node; }   # rm first: the cmdline there may be a FIFO
+  mk810 "node|/usr/local/unraid-api/dist/main.js"
+  v=$(two true); ok '[ "$v" = "$base $base " ]' "control: two scans, the API node with the highest oom_score is never the victim ($v)"
+  v=$(two "$fifo"); ok '[ "$v" = "$base $base " ] && grep -Eq "^ident_cached=[1-9]" "$W/two/oomd.status" && grep -qx "ident_unknown=0" "$W/two/oomd.status"' "a protected process that stops answering stays protected: the answer read before is used ($v; $(st))"
+  mk810 "node|x.js"
+  v=$(two "$fifo"); ok '[ "$v" = "810 810 " ] && grep -Eq "^ident_cached=[1-9]" "$W/two/oomd.status"' "a process read before as not protected stays a candidate when it stops answering ($v; $(st))"
+  mk810 "node|/usr/local/unraid-api/dist/main.js"
+  reuse="sed -i 's/ 100 1000 / 222 1000 /' $P/810/stat && $fifo"
+  v=$(two "$reuse"); ok '[ "$v" = "$base $base " ] && grep -qx "ident_cached=0" "$W/two/oomd.status" && grep -Eq "^ident_unknown=[1-9]" "$W/two/oomd.status"' "pid reuse: another process (other start time) under the API's pid inherits nothing, it is unknown ($v; $(st))"
+  mk810 "node|x.js"
+  v=$(two "$reuse"); ok '[ "$v" = "810 $base " ] && grep -qx "ident_cached=0" "$W/two/oomd.status"' "pid reuse the other way: the answer 'not protected' is not inherited either, the new process is left alone ($v; $(st))"
+  rm -rf "${P:?}/810"
+  # the answers are collected before memory is short (at start, then every 30 s)
+  printf 'MemTotal: 4194304 kB\nMemAvailable: 4000000 kB\nShmem: 2048 kB\n' >"$P/meminfo"
+  two true >/dev/null
+  ok 'grep -Eq "^ident_remembered=[1-9]" "$W/two/oomd.status" && ! grep -qs would-kill "$W/two/kills.csv"' "with memory free no victim is looked for, and the answers are on record all the same ($(st))"
+  printf 'MemTotal: 4194304 kB\nMemAvailable: 102400 kB\nShmem: 2048 kB\n' >"$P/meminfo"
+  # the time box: a never-read process is left alone for UNK_PASSES passes and UNK_GRACE_S seconds, then it is a candidate
+  rm -rf "${P:?}/810"; mkstuck "$P" 810 node 800000 999 0 / "" 1 0 "mnt:[1]" /usr/local/bin/node
+  v=$(two true); ok '[ "$v" = "$base $base " ] && grep -Eq "^ident_unknown=[1-9]" "$W/two/oomd.status" && grep -qx "ident_aged=0" "$W/two/oomd.status"' "never read, two scans within a second: inside the 10 s grace it is left alone ($v; $(st))"
+  v=$(OOMD_TEST_GRACE_S=0 two true); ok '[ "$v" = "$base 810 " ] && grep -Eq "^ident_aged=[1-9]" "$W/two/oomd.status"' "the same with the grace over (passes alone decide): unknown in the first scan, an ordinary candidate and the victim in the second ($v; $(st))"
+  # the process answers again: a writer on the FIFO lets the waiting read return (as the kernel does when the lock is
+  # free again), then the file is a plain one
+  back="printf x > $P/810/cmdline; sleep 0.3; rm -f $P/810/cmdline && printf 'node\\0/usr/local/unraid-api/dist/main.js\\0' > $P/810/cmdline"
+  v=$(OOMD_TEST_GRACE_S=0 two "$back"); ok '[ "$v" = "$base $base " ] && grep -qx "ident_aged=0" "$W/two/oomd.status"' "it answers before the grace is over and is the API: protected, never taken ($v; $(st))"
+  rm -rf "${P:?}/810"
+  # worst case for one scan: every read the killer may wait for (64) never answers
+  PM=$W/manyproc; mkdir -p "$PM"; cp "$P/meminfo" "$PM/meminfo"
+  mkproc "$PM" 1 init 100 0 0 / "" 0 0 "mnt:[1]" /sbin/init
+  mkproc "$PM" 20 hog 300000 800 0 "/docker/$ID" "" 1 0 "mnt:[2]"
+  for i in $(seq 1001 1070); do mkstuck "$PM" "$i" node 1000 900 0 / "" 1 0 "mnt:[1]" /usr/local/bin/node; done
+  s=$W/many; rm -rf "$s"; mkdir -p "$s"; t0=$(date +%s.%N)
+  "$TB" --mode observe --proc-root "$PM" --state-dir "$s" --sustain 0 --once --read-timeout-ms 1000 --protect-ident "$IDENTS" >"$W/many.out" 2>&1; rc=$?
+  t1=$(date +%s.%N); took=$(echo "$t1 $t0" | awk '{printf "%.1f", $1 - $2}')
+  ok '[ $rc = 0 ] && [ "$(tail -n 1 "$s/kills.csv" | cut -d, -f3)" = 20 ] && grep -qx "proc_reads_waiting=64" "$s/oomd.status" && awk "BEGIN{exit !($took >= 3 && $took < 7)}"' "worst case: 70 host node processes never answer, 1 s limit as in use; the killer waits 3 x 1 s, then 20 ms for each of the next 61, refuses the rest at once, leaves all 70 alone and still names the container hog ($took s, rc=$rc, $(grep -h '^proc_reads_waiting' "$s/oomd.status"))"
 else
   ok false "the test build of bulkhead-oomd compiles: $(head -c 400 "$W/gcc.log")"
 fi

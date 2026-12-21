@@ -73,6 +73,14 @@
       li.appendChild(node('span', 'Why: ' + a.cause + ' Source: ' + a.source, 'bh-small'));
       ul.appendChild(li);
     });
+    var wg = d.webgui || {}, wt = el('bh-status-webgui').tBodies[0];
+    (wg.rows || []).forEach(function (r) {
+      var tr = node('tr');
+      var th = node('th', r[0]); th.setAttribute('scope', 'row'); tr.appendChild(th);
+      cell(tr, r[1], null, r[0] === 'Burst or held' && wg.state === 'held' ? 'bh-lvl-watch-text' : null);
+      cell(tr, r[2], null, 'bh-source');
+      wt.appendChild(tr);
+    });
     var pt = el('bh-status-protect').tBodies[0];
     (pr.procs || []).forEach(function (r) {
       var tr = node('tr');

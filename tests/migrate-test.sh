@@ -138,5 +138,16 @@ mig; rc=$?
 ok '[ $rc = 1 ] && grep -q "4194302" $R/out.txt && grep -q "did not end" $R/out.txt' "a host killer that does not end stops the move (rc $rc)"
 ok '[ -e $R/boot/config/plugins/unraid-memshield.plg ] && [ ! -e $R/plugin.log ]' 'and nothing is removed'
 
+# 2026.12.21a: a command line that never answers (a FIFO nobody writes to) must not hang the move
+setup procs3
+mkp 4194303 /usr/bin/php php /usr/local/sbin/other 'mnt:[4026531841]'; rm -f "$R/proc/4194303/cmdline"; mkfifo "$R/proc/4194303/cmdline"
+t0=$(date +%s); mig; rc=$?; t1=$(date +%s)
+ok '[ $rc = 0 ] && [ $((t1 - t0)) -le 90 ]' "a php process whose command line never answers does not hang the move and is not taken for the old daemon (rc $rc, $((t1 - t0)) s)"
+setup procs4
+mkp 4194304 /usr/bin/php php /usr/local/sbin/other 'mnt:[4026531841]'; rm -f "$R/proc/4194304/cmdline"; mkfifo "$R/proc/4194304/cmdline"
+echo 4194304 >"$R/var/run/unraid-memshield/memshieldd.pid"
+mig; rc=$?
+ok '[ $rc = 1 ] && grep -q "4194304" $R/out.txt && grep -q "did not end" $R/out.txt' "the same process named by Memshield's pid file counts as its daemon: the move stops while it lives (rc $rc)"
+
 echo "migrate: $n checks, $fail failed"
 [ "$fail" = 0 ]

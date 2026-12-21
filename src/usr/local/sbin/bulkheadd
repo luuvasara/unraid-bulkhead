@@ -55,7 +55,8 @@ if ($seed !== '') bh_log($seed);
 [$cfg, $cfgErr] = bh_config();
 bh_log('started (' . implode(', ', array_map(fn($k) => "$k=" . $cfg[$k], ['DOCKER_CAP_MODE', 'CONTAINER_CAP_MODE', 'PLUGIN_CAP_MODE', 'PROTECT_MODE', 'OOM_MODE'])) . ')');
 
-$next = ['scan' => 0, 'sample' => 0, 'kills' => 0, 'flush' => time() + 600, 'trim' => time() + 300];
+$next = ['scan' => 0, 'sample' => 0, 'kills' => 0, 'flush' => time() + 600, 'trim' => time() + 300, 'webgui' => 0, 'webguiDeep' => 0];
+$unreadSeen = [];
 $plan = [];
 $lastSummary = '';
 while (!$stop) {
@@ -101,6 +102,22 @@ while (!$stop) {
     bh_sample($cfg, $plan);
     $next['sample'] = $now + (int)$cfg['SAMPLE_INTERVAL'];
   }
+  /* the web GUI's PHP workers: counted every few seconds, memory and the log once a minute */
+  if ($now >= $next['webgui']) {
+    $deep = $now >= $next['webguiDeep'];
+    bh_webgui_sample($now, $deep);
+    $next['webgui'] = $now + BH_WEBGUI_EVERY;
+    if ($deep) $next['webguiDeep'] = $now + 60;
+  }
+  /* processes whose command line cannot be read: one log line each, when first seen */
+  $unreadNow = [];
+  foreach ($plan['protect']['unreadable'] ?? [] as $u) {
+    $k = $u['why'] === 'nohelper' ? 'nohelper' : $u['pid'];   // no reader = every process: one line, not one per process
+    $unreadNow[$k] = true;
+    if ($k === 'nohelper') { if (!isset($unreadSeen[$k])) bh_log('bulkhead-procread cannot be started: no command line is read: processes read before keep their role and plugin, the others are left alone'); }
+    elseif (!isset($unreadSeen[$k])) bh_log("the command line of pid {$u['pid']} ({$u['comm']}) cannot be read (" . ($u['why'] === 'nohelper' ? 'the reader program did not start' : 'no answer within 1 s') . '); ' . (!empty($u['kept']) ? 'the command line read earlier from this process is used' : 'it was never read, so it is left alone (not moved, not counted)'));
+  }
+  $unreadSeen = $unreadNow;
   if ($now >= $next['kills']) {
     $sent = bh_notify_kills($cfg);
     /* a new kill reaches the flash drive soon, at most one extra copy per 5 minutes */
@@ -116,6 +133,7 @@ while (!$stop) {
   sleep(1);
 }
 bh_oomd_stop($oomd);
+bh_slow_read(0, '', true);   // ends the reader of /proc files
 [$ok, $msg] = bh_flush();
 bh_log('stopped' . ($ok ? "; $msg" : ''));
 @unlink(bh_run('bulkheadd.pid'));

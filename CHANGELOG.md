@@ -2,6 +2,20 @@
 
 Copied by the build from the <CHANGES> block of unraid-bulkhead.plg; edit the .plg, not this file.
 
+## 2026.12.21i
+- Early OOM killer: the call that asks the kernel to free a killed process's memory at once now has the same time limit as the process name reads (1 s). When the call does not return in that time, the killer goes on with its next check and the kernel frees the memory when the process ends, as it always does. A process that waits like this is not chosen again: the next check goes to the next process. How a process is ended is unchanged.
+- The killer's status file has two new lines: release_timeouts and releases_waiting.
+## 2026.12.21g
+- Process name reads now have a time limit. A process that is stuck in the kernel never answers when its command line is read (ps and pgrep hang on it too), and Bulkhead waited with it. The daemon, the early OOM killer, the bulkhead command and the migration script now give each such read a time limit. A process that stops answering keeps the role it had: the command line read earlier from the same process (same pid and start time) is used. A process that never answered is left alone: not moved between groups, not counted in a group, not taken by Bulkhead's OOM killer when the answer would depend on its arguments; the kernel's own OOM killer still covers it. Both kinds are counted under Assessments ("Unreadable"). A scan waits for at most 3 such reads; what it did not get to is read first in the next scan.
+- A process whose command line was never read is left alone for a short time only (the daemon: 3 scans; the early OOM killer: 3 passes and 10 s). After that it is handled by its program file, parent and cgroup alone and can be chosen like any other process. What it started gets nothing from it. It counts as the mover only when Unraid's mover pid file names it or one of its children runs the move program.
+- New program file bulkhead-procread (the killer's program under its own name) does these reads for the daemon.
+## 2026.12.21f
+- Status tab: new block "Web GUI workers". It shows the limit of PHP workers, how many run now, the most seen, how often the limit was reached, how many requests wait, the memory per worker, the highest limit the memory allows, and whether a full pool was a short burst or is held. Every row names where its number was read.
+- A full pool is told apart: a burst drains in seconds (one tab reloading); held means requests waited on every sample for 60 s or longer. Bulkhead shows this only: it does not change the limit and sends no notification about it.
+- Worker memory is now measured as PSS (shared memory counted once). The old line summed RSS, which counts the memory the workers share once per worker.
+- The counting runs in the Bulkhead daemon and asks nothing of php-fpm, so it keeps working while every worker is busy. Its reads that can stop answering (a worker's memory file, the ss program) have a time limit of 1 s.
+- Caps, protection and the early OOM killer are unchanged.
+
 ## 2026.12.18a
 - Author shown as luuvasara (was "Bulkhead project").
 - The Plugins page shows the name Bulkhead and its description, not the plugin ID: the package now has its README.

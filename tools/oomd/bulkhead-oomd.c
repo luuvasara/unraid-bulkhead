@@ -13,6 +13,21 @@
  *
  * Why a static C program and not a shell or PHP loop: under memory pressure a script's own pages are evicted and every
  * fork can stall; this program locks its memory (mlockall), never forks, and reads /proc with plain read(2).
+ *
+ * /proc/<pid>/cmdline and smaps_rollup take the lock on the process's memory map. When a process is stuck in the kernel
+ * holding that lock, such a read does not return (and only SIGKILL of the reader ends it). These two files are therefore
+ * read by a reader thread with a time limit (--read-timeout-ms, 1000): after the limit the thread is left behind, the
+ * read counts as "no answer", and that pid is not read again while its thread still waits. What then happens to an
+ * identity that needs argv (ident_match):
+ *   - the answer of the last read that did return is used, when it was for the same pid AND start time (a process that
+ *     was the API stays protected, one that was not stays a candidate; a reused pid inherits nothing);
+ *   - with no such answer the process is "unknown": it is not chosen, not counted into a worker pool, and is no pool
+ *     master. Nothing is done with it in either direction; the kernel's own OOM killer still covers it.
+ * So that the answer exists before a process gets stuck, every host process is asked once at start and then every
+ * 30 s (warm). Identities of the program file alone, --protect names, cgroups and oom_score_adj need no command line
+ * and work as always.
+ * --proc-reader runs only that reader, for bulkheadd: lines "PID c" (cmdline) or "PID s" (smaps_rollup) on stdin,
+ * the answer "OK <bytes>\n<data>", "TIMEOUT\n" or "ERR\n" on stdout.
  * Notifications and the flash copy are done later by bulkheadd, which reads kills.csv.
  *
  * Never chosen: pid 1, itself, kernel threads (PF_KTHREAD), oom_score_adj -1000, a comm in --protect (names the user
@@ -33,6 +48,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +73,27 @@
 #define PF_KTHREAD 0x00200000UL
 #define MAXPROT 64
 #define TOPN 25
+/* reads that may wait at the same time. Each is one parked thread with a stack of RD_STACK and about 9 KiB of buffer,
+ * all of it locked in memory (mlockall): 64 of them hold under 5 MiB. When all are in use no command line can be read
+ * at all, so the number is well above a pile-up of stuck processes that still leaves a server running */
+#define MAXSTUCK 64
+#define RD_STACK (64 * 1024)   /* the reader thread calls open/read/close only; the default (8 MiB with glibc) would be locked whole */
+/* full waits (--read-timeout-ms) one pass over the processes may spend; after them a read gets PASS_SHORT_MS, which a
+ * healthy read needs a fraction of. So a pass with 64 stuck processes costs 3 x 1 s + 61 x 20 ms, about 4 s, once:
+ * a stuck pid is refused at once from then on */
+#define PASS_WAITS 3
+#define PASS_SHORT_MS 20
+/* remembered answers (pid, start time, 2 bytes). Only host processes whose program file is one an argv identity names
+ * (node, php, bash) are ever asked, a few dozen on a server; 512 leaves room and is 8 KiB */
+#define MAXIDC 512
+/* how long "unknown" (never read, no answer) keeps a process out of the kill decision: UNK_PASSES passes in a row that
+ * got no answer AND UNK_GRACE_S seconds since the first of them. One pass can fall into a lock that a healthy process
+ * holds for a moment (a large mmap or munmap: milliseconds, seldom a second); three passes spread over ten seconds
+ * cannot, so a process still unread then is the stuck kind, which does not come back on its own. After that it is an
+ * ordinary candidate (the answer is "no identity"): being unreadable buys ten seconds, not an exemption. */
+#define UNK_PASSES 3
+#define UNK_GRACE_S 10
+#define RBUF 8192
 #ifndef VERSION
 #define VERSION "dev"
 #endif
@@ -79,6 +116,13 @@ static char init_mnt[64] = "";
 static int nprotect_cg = 0;
 static volatile sig_atomic_t stop_flag = 0;
 static long page_kb = 4;
+static long read_timeout_ms = 1000;   /* limit for a read of /proc/<pid>/cmdline or smaps_rollup */
+static long read_timeouts = 0;
+static int pass_timeouts = 0;   /* reads that did not return in this pass (scan, warm, or one request of the reader) */
+static int ident_aged = 0;       /* in the last scan: never-read processes past the grace, treated as ordinary candidates */
+static unsigned pass_no = 0;     /* counts scan and warm passes, so that one pass adds one to a process's count */
+static long unk_grace_s = UNK_GRACE_S;
+static int ident_cached = 0, ident_unknown = 0;   /* in the last scan: answers taken from memory, processes left alone */
 
 static void on_term(int s) { (void)s; stop_flag = 1; }
 
@@ -105,6 +149,138 @@ static void copy(char *out, size_t len, const char *src) {
 }
 
 static void pjoin(char *out, size_t len, const char *rel) { snprintf(out, len, "%s/%s", proc_root, rel); }
+
+/* ---------- reads that can block: one reader thread, a time limit, threads that do not return are left behind ---------- */
+struct reader {
+  pthread_t th;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  char path[512];
+  char buf[RBUF];
+  ssize_t n;
+  int pid;
+  int state;       /* 0 idle, 1 a read is wanted, 2 the read is done */
+  int abandoned;   /* the caller stopped waiting; the thread ends when its read returns */
+  int finished;
+};
+static struct reader *rd_cur = NULL;
+static struct reader *rd_stuck[MAXSTUCK];
+static int rd_nstuck = 0;
+
+static void *reader_main(void *arg) {
+  struct reader *r = arg;
+  pthread_mutex_lock(&r->mu);
+  for (;;) {
+    while (r->state != 1) pthread_cond_wait(&r->cv, &r->mu);
+    pthread_mutex_unlock(&r->mu);
+    ssize_t n = slurp(r->path, r->buf, sizeof r->buf);
+    pthread_mutex_lock(&r->mu);
+    r->n = n;
+    r->state = 2;
+    if (r->abandoned) { r->finished = 1; pthread_mutex_unlock(&r->mu); return NULL; }
+    pthread_cond_signal(&r->cv);
+  }
+}
+
+static struct reader *reader_new(void) {
+  struct reader *r = calloc(1, sizeof *r);
+  if (!r) return NULL;
+  pthread_condattr_t ca;
+  pthread_condattr_init(&ca);
+  pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+  pthread_mutex_init(&r->mu, NULL);
+  pthread_cond_init(&r->cv, &ca);
+  pthread_condattr_destroy(&ca);
+  sigset_t all, old;   /* signals stay with the main thread */
+  sigfillset(&all);
+  pthread_sigmask(SIG_BLOCK, &all, &old);
+  pthread_attr_t at;
+  pthread_attr_init(&at);
+  pthread_attr_setstacksize(&at, RD_STACK);
+  int e = pthread_create(&r->th, &at, reader_main, r);
+  pthread_attr_destroy(&at);
+  pthread_sigmask(SIG_SETMASK, &old, NULL);
+  if (e != 0) { pthread_cond_destroy(&r->cv); pthread_mutex_destroy(&r->mu); free(r); return NULL; }
+  return r;
+}
+
+/* /proc/<pid>/<what> into out. The bytes read (out is NUL-terminated), -1 when it cannot be read, -2 when the read did
+ * not return within the limit, the pid's earlier read still waits, MAXSTUCK reads wait, or no reader thread could be
+ * made. Never a direct read: a caller treats -2 as "unknown", not as "empty". */
+static ssize_t timed_slurp(int pid, const char *what, char *out, size_t len) {
+  static int warned = 0;
+  out[0] = 0;
+  for (int i = 0; i < rd_nstuck; ) {   /* threads whose read came back after all */
+    struct reader *s = rd_stuck[i];
+    pthread_mutex_lock(&s->mu);
+    int fin = s->finished;
+    pthread_mutex_unlock(&s->mu);
+    if (!fin) { i++; continue; }
+    pthread_join(s->th, NULL);
+    pthread_cond_destroy(&s->cv);
+    pthread_mutex_destroy(&s->mu);
+    free(s);
+    rd_stuck[i] = rd_stuck[--rd_nstuck];
+  }
+  for (int i = 0; i < rd_nstuck; i++)
+    if (rd_stuck[i]->pid == pid) return -2;
+  if (rd_nstuck >= MAXSTUCK) return -2;
+  if (!rd_cur && !(rd_cur = reader_new())) {
+    if (!warned) { syslog(LOG_ERR, "cannot start the reader thread: command lines are not read"); warned = 1; }
+    return -2;
+  }
+  struct reader *r = rd_cur;
+  struct timespec until;
+  clock_gettime(CLOCK_MONOTONIC, &until);
+  long lim_ms = pass_timeouts >= PASS_WAITS && read_timeout_ms > PASS_SHORT_MS ? PASS_SHORT_MS : read_timeout_ms;
+  until.tv_sec += lim_ms / 1000;
+  until.tv_nsec += (lim_ms % 1000) * 1000000L;
+  if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+  pthread_mutex_lock(&r->mu);
+  snprintf(r->path, sizeof r->path, "%s/%d/%s", proc_root, pid, what);
+  r->pid = pid;
+  r->state = 1;
+  pthread_cond_signal(&r->cv);
+  int e = 0;
+  while (r->state != 2 && e == 0) e = pthread_cond_timedwait(&r->cv, &r->mu, &until);
+  if (r->state != 2) {
+    r->abandoned = 1;
+    rd_stuck[rd_nstuck++] = r;
+    rd_cur = NULL;
+    read_timeouts++;
+    pass_timeouts++;
+    pthread_mutex_unlock(&r->mu);
+    syslog(LOG_WARNING, "pid %d: reading /proc/%d/%s did not return within %ld ms (its memory map is locked: a process stuck in the kernel); not read again while that read waits",
+           pid, pid, what, lim_ms);
+    return -2;
+  }
+  ssize_t n = r->n;
+  if (n >= 0) {
+    if ((size_t)n > len - 1) n = (ssize_t)(len - 1);
+    memcpy(out, r->buf, (size_t)n);
+    out[n] = 0;
+  }
+  r->state = 0;
+  pthread_mutex_unlock(&r->mu);
+  return n;
+}
+
+/* --proc-reader: the reader alone, for bulkheadd (see the head of this file). Ends when stdin closes. */
+static int reader_loop(void) {
+  static char line[64], buf[RBUF];
+  while (fgets(line, sizeof line, stdin)) {
+    char *e = NULL;
+    long pid = strtol(line, &e, 10);
+    if (e == line || pid < 1 || pid > 4194304 || e[0] != ' ' || (e[1] != 'c' && e[1] != 's') || e[2] != '\n') { fputs("ERR\n", stdout); fflush(stdout); continue; }
+    pass_timeouts = 0;   /* the caller (bulkheadd) keeps its own count of waits per scan */
+    ssize_t n = timed_slurp((int)pid, e[1] == 'c' ? "cmdline" : "smaps_rollup", buf, sizeof buf);
+    if (n == -2) fputs("TIMEOUT\n", stdout);
+    else if (n < 0) fputs("ERR\n", stdout);
+    else { fprintf(stdout, "OK %zd\n", n); fwrite(buf, 1, (size_t)n, stdout); }
+    if (fflush(stdout) != 0) return 1;
+  }
+  return 0;
+}
 
 struct mem { long total_kb, avail_kb, shmem_kb, swapfree_kb, cached_kb, arc_kb, arc_free_kb, eff_kb; };
 
@@ -174,12 +350,10 @@ static void clean(char *s) {
 }
 
 static void read_exe(int pid, char *out, size_t len) {
-  char path[512], rel[64], buf[4096];
-  snprintf(rel, sizeof rel, "%d/cmdline", pid);
-  pjoin(path, sizeof path, rel);
-  ssize_t n = slurp(path, buf, sizeof buf);
+  char buf[4096];
+  ssize_t n = timed_slurp(pid, "cmdline", buf, sizeof buf);
   out[0] = 0;
-  if (n <= 0) return;
+  if (n <= 0) return;   /* also when the read did not return in time: the snapshot then shows "-" */
   copy(out, len, buf);   /* argv[0] ends at the first NUL: the arguments are never copied */
   clean(out);
 }
@@ -304,15 +478,111 @@ static int host_root(int pid, const char *cgroup) {
   return mnt[0] && strcmp(mnt, init_mnt) == 0;
 }
 
-/* the executable and the listed argv entries are exactly those of one identity */
-static int ident_match(int pid, const struct ident *ids, int n) {
+/* starttime (field 22 of /proc/<pid>/stat), or 0: with the pid it names one process, a reused pid has a later one */
+static unsigned long long start_of(int pid) {
+  char path[512], rel[64], buf[4096];
+  snprintf(rel, sizeof rel, "%d/stat", pid);
+  pjoin(path, sizeof path, rel);
+  if (slurp(path, buf, sizeof buf) <= 0) return 0;
+  char *q = strrchr(buf, ')');
+  if (!q) return 0;
+  for (int f = 2; f < 22 && q; f++) q = strchr(q + 1, ' ');   /* q is at the space before field f+1 */
+  return q ? strtoull(q + 1, NULL, 10) : 0;
+}
+
+/* the last answer of ident_match per process and identity set (0 --protect-ident, 1 --protect-tree, 2 --pool-ident) */
+struct idc { int pid; unsigned long long start; unsigned char known, match; unsigned short unk; unsigned last_pass; time_t unk_since; };
+static struct idc idc[MAXIDC];
+static int nidc = 0;
+
+static struct idc *idc_find(int pid, unsigned long long start) {
+  if (start == 0) return NULL;
+  for (int i = 0; i < nidc; i++)
+    if (idc[i].pid == pid && idc[i].start == start) return &idc[i];
+  return NULL;
+}
+
+static void idc_put(int pid, unsigned long long start, int set, int match) {
+  if (start == 0) return;
+  struct idc *c = idc_find(pid, start);
+  if (!c) {
+    for (int i = 0; i < nidc && !c; i++)
+      if (idc[i].pid == pid) { c = &idc[i]; c->known = c->match = 0; c->unk = 0; }   /* the pid is another process now */
+    if (!c) {
+      if (nidc >= MAXIDC) return;   /* full: this process is not remembered, and is "unknown" if it stops answering */
+      c = &idc[nidc++];
+      c->known = c->match = 0;
+      c->unk = 0;
+    }
+    c->pid = pid;
+    c->start = start;
+  }
+  c->unk = 0;
+  c->known |= (unsigned char)(1u << set);
+  if (match) c->match |= (unsigned char)(1u << set); else c->match &= (unsigned char)~(1u << set);
+}
+
+static time_t mono_s(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec;
+}
+
+/* A read that got no answer for a process with no answer on record. 1: still inside the grace (the caller answers
+ * "unknown"); 0: past it, or the table is full and the process cannot be followed (then there is no grace: an
+ * exemption that nothing counts down would never end). */
+static int unk_young(int pid, unsigned long long start) {
+  if (start == 0) return 0;
+  struct idc *c = idc_find(pid, start);
+  if (!c) {
+    for (int i = 0; i < nidc && !c; i++)
+      if (idc[i].pid == pid) c = &idc[i];   /* the pid is another process now */
+    if (!c) {
+      if (nidc >= MAXIDC) return 0;
+      c = &idc[nidc++];
+    }
+    c->pid = pid; c->start = start; c->known = c->match = 0; c->unk = 0;
+  }
+  if (c->unk == 0) { c->unk_since = mono_s(); c->last_pass = pass_no; c->unk = 1; }
+  else if (c->last_pass != pass_no) { c->last_pass = pass_no; if (c->unk < 65535) c->unk++; }
+  return !(c->unk >= UNK_PASSES && mono_s() - c->unk_since >= unk_grace_s);
+}
+
+/* forget processes that are gone (pid missing, or the pid has another start time) */
+static void idc_sweep(void) {
+  for (int i = 0; i < nidc; )
+    if (start_of(idc[i].pid) != idc[i].start) idc[i] = idc[--nidc]; else i++;
+}
+
+/* 1: the executable and the listed argv entries are exactly those of one identity; 0: they are not; -1: unknown.
+ * The command line is read only when an identity with this executable lists argv entries, and with a time limit
+ * (timed_slurp). When that read does not return, the answer of the last read of the same process (pid and start time)
+ * is given; without one the answer is -1, and the callers then do nothing with the process (head of this file). */
+static int ident_match(int pid, const struct ident *ids, int n, int set) {
   if (n == 0) return 0;
-  char exe[512], path[512], rel[64], buf[4096];
+  char exe[512], buf[4096];
   read_link(pid, "exe", exe, sizeof exe);
   if (!exe[0]) return 0;
-  snprintf(rel, sizeof rel, "%d/cmdline", pid);
-  pjoin(path, sizeof path, rel);
-  ssize_t len = slurp(path, buf, sizeof buf);
+  int need = 0, ppid = -1;
+  for (int k = 0; k < n; k++) {
+    if (strcmp(exe, ids[k].exe) != 0) continue;
+    if (ids[k].ppid1) {   /* the daemon itself (php-fpm, nginx master), not its workers */
+      if (ppid < 0) ppid = ppid_of(pid);
+      if (ppid != 1) continue;
+    }
+    if (ids[k].nargs == 0) return 1;
+    need = 1;
+  }
+  if (!need) return 0;
+  unsigned long long st = start_of(pid);   /* before the read: an answer is never filed under a later process */
+  ssize_t len = timed_slurp(pid, "cmdline", buf, sizeof buf);
+  if (len == -2) {
+    struct idc *c = idc_find(pid, st);
+    if (c && (c->known >> set & 1)) { ident_cached++; return c->match >> set & 1; }
+    if (!unk_young(pid, st)) { ident_aged++; return 0; }   /* past the grace: no identity, an ordinary candidate */
+    ident_unknown++;
+    return -1;
+  }
   const char *argv[16];
   int argc = 0;
   for (ssize_t i = 0; len > 0 && i < len && argc < 16; ) {
@@ -320,32 +590,69 @@ static int ident_match(int pid, const struct ident *ids, int n) {
     i += (ssize_t)strlen(buf + i) + 1;
   }
   for (int k = 0; k < n; k++) {
-    if (strcmp(exe, ids[k].exe) != 0) continue;
-    if (ids[k].ppid1 && ppid_of(pid) != 1) continue;   /* the daemon itself (php-fpm, nginx master), not its workers */
+    if (strcmp(exe, ids[k].exe) != 0 || ids[k].nargs == 0) continue;
+    if (ids[k].ppid1 && ppid != 1) continue;
     int ok = 1;
     for (int a = 0; a < ids[k].nargs && ok; a++)
       ok = ids[k].argi[a] < argc && strcmp(argv[ids[k].argi[a]], ids[k].argv[a]) == 0;
-    if (ok) return 1;
+    if (ok) { idc_put(pid, st, set, 1); return 1; }
   }
+  idc_put(pid, st, set, 0);
   return 0;
 }
 
-/* a host process that is a --protect-ident, or has an ancestor (64 levels at most) that is a host --protect-tree
- * identity: the mover runs bash, php and move/rsync children that carry no mark of their own. Checked only for a
- * would-be victim: it reads a few files per level. */
+/* 1: a host process that is a --protect-ident, or has an ancestor (64 levels at most) that is a host --protect-tree
+ * identity: the mover runs bash, php and move/rsync children that carry no mark of their own. 2: that cannot be told
+ * (the process, or an ancestor that may be the mover, does not answer and was never read): callers leave such a
+ * process alone, it is neither a victim nor counted as protected. 0: neither. Checked only for a would-be victim: it
+ * reads a few files per level. */
 static int strict_protected(const struct proc *p) {
   if (!host_root(p->pid, p->cgroup)) return 0;
-  if (ident_match(p->pid, idents, nidents)) return 1;
+  int r = ident_match(p->pid, idents, nidents, 0), unknown = r < 0;
+  if (r == 1) return 1;
+  /* "unknown" is about the process itself only. An ancestor that does not answer and was never read gives its
+     descendants nothing: they are judged by what can be read (a mover that was read before it stopped answering is
+     on record and still covers its tree). */
   int pid = p->pid;
   for (int depth = 0; depth < 64 && pid > 1; depth++) {
     char cg[256];
     read_cgroup(pid, cg, sizeof cg);
-    if (host_root(pid, cg) && ident_match(pid, tree_idents, ntree)) return 1;
+    if (host_root(pid, cg)) {
+      r = ident_match(pid, tree_idents, ntree, 1);
+      if (r == 1) return 1;
+      if (r < 0 && pid == p->pid) unknown = 1;
+    }
     int pp = ppid_of(pid);
     if (pp == pid) break;
     pid = pp;
   }
-  return 0;
+  return unknown ? 2 : 0;
+}
+
+/* ask every host process once, so that an answer is on record before a process stops answering; forget the gone */
+static void warm(void) {
+  int c = ident_cached, u = ident_unknown, a = ident_aged;
+  pass_timeouts = 0;
+  pass_no++;
+  idc_sweep();
+  DIR *d = opendir(proc_root);
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d))) {
+      if (!isdigit((unsigned char)e->d_name[0])) continue;
+      int pid = atoi(e->d_name);
+      char cg[256];
+      read_cgroup(pid, cg, sizeof cg);
+      if (!host_root(pid, cg)) continue;
+      ident_match(pid, idents, nidents, 0);
+      ident_match(pid, tree_idents, ntree, 1);
+      ident_match(pid, pool_idents, npool, 2);
+    }
+    closedir(d);
+  }
+  ident_cached = c;   /* the two counters describe the last scan for a victim, not this pass */
+  ident_unknown = u;
+  ident_aged = a;
 }
 
 /* RSS of every protected process, for the no-victim note (at most once a minute, so the full check is affordable) */
@@ -358,7 +665,7 @@ static long protected_rss_kb(void) {
     if (!isdigit((unsigned char)e->d_name[0])) continue;
     struct proc p;
     if (read_proc(atoi(e->d_name), &p) < 0) continue;
-    if (is_protected(&p) || strict_protected(&p)) sum += p.rss_kb;
+    if (is_protected(&p) || strict_protected(&p) == 1) sum += p.rss_kb;
   }
   closedir(d);
   return sum;
@@ -395,7 +702,7 @@ static int find_masters(struct pool *pools) {
     if (ppid_of(pid) != 1) continue;
     char cg[256];
     read_cgroup(pid, cg, sizeof cg);
-    if (!host_root(pid, cg) || !ident_match(pid, pool_idents, npool)) continue;
+    if (!host_root(pid, cg) || ident_match(pid, pool_idents, npool, 2) != 1) continue;   /* unknown is no pool master */
     memset(&pools[n], 0, sizeof pools[n]);
     struct proc mp;
     if (read_proc(pid, &mp) < 0 || mp.start == 0) continue;   /* the master's start time is taken when it qualifies */
@@ -424,8 +731,13 @@ static struct pool *pool_of(const struct proc *p, struct pool *pools, int np) {
 
 /* Scan all processes: the victim (highest oom_score, then RSS, not protected; or a worker pool, see above) and the
  * TOPN by RSS. */
+static int release_waits(const struct proc *p);
+
 static int scan(struct proc *victim, struct proc *top, int *ntop, long total_kb) {
   static struct pool pools[MAXMASTERS];
+  ident_cached = ident_unknown = ident_aged = 0;
+  pass_no++;
+  pass_timeouts = 0;
   int np = find_masters(pools);
   DIR *d = opendir(proc_root);
   if (!d) return -1;
@@ -445,6 +757,7 @@ static int scan(struct proc *victim, struct proc *top, int *ntop, long total_kb)
       if (*ntop < TOPN) (*ntop)++;
     }
     if (p.rss_kb == 0 || is_protected(&p)) continue;
+    if (release_waits(&p)) continue;   /* killed already, its memory still waits for the kernel: the next one is chosen */
     struct pool *pl = np ? pool_of(&p, pools, np) : NULL;
     if (pl) {
       if (strict_protected(&p)) continue;   /* a protect identity always wins over pool membership */
@@ -556,10 +869,153 @@ static void snapshot(const char *action, const char *note, const struct mem *m, 
 
 #ifdef OOMD_TEST
 /* tests only (never in the shipped build): a command run between the scan and the kill, to change the process */
+/* OOMD_TEST_SCANS=N with --once: N more passes of the main loop in the same process, OOMD_TEST_RESCAN run before each */
+static int test_rescan(void) {
+  static int left = -1;
+  if (left < 0) { const char *n = getenv("OOMD_TEST_SCANS"); left = n ? atoi(n) : 0; }
+  if (left <= 0) return 0;
+  left--;
+  const char *c = getenv("OOMD_TEST_RESCAN");
+  if (c && *c && system(c) != 0) fprintf(stderr, "test hook failed\n");
+  return 1;
+}
+static void test_grace(void) { const char *g = getenv("OOMD_TEST_GRACE_S"); if (g && *g) unk_grace_s = atol(g); }
 static void test_between(void) { const char *c = getenv("OOMD_TEST_BETWEEN"); if (c && *c && system(c) != 0) fprintf(stderr, "test hook failed\n"); }
 #else
+static void test_grace(void) {}
 static void test_between(void) {}
 #endif
+
+/* ---------- process_mrelease with a time limit ----------
+ * process_mrelease takes the victim's memory map lock (for reading) like the reads above. When a task stuck in the
+ * kernel holds that lock and another waits for it, the call does not return either, although the victim has its
+ * SIGKILL. It is therefore made by a thread, and the killer waits for it no longer than --read-timeout-ms: after the
+ * limit the thread is left behind (it closes the pidfd when the call returns) and the main loop goes on. The memory is
+ * freed by the kernel when the process ends in any case; the call only makes that sooner.
+ * A process whose release still waits has its SIGKILL and is shown by /proc with its memory until the lock is let go.
+ * The scan leaves it out (release_waits): choosing it again would repeat the kill, and its line in kills.csv, every
+ * pass while the processes that can be ended keep the memory. */
+struct releaser {
+  pthread_t th;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  int pfd;
+  int pid;                    /* the process of a release that still waits, with its start time (release_waits) */
+  unsigned long long start;
+  int state;       /* 0 idle, 1 a release is wanted, 2 the release is done */
+  int abandoned;   /* the caller stopped waiting; the thread closes the pidfd and ends when the call returns */
+  int finished;
+};
+static struct releaser *rl_cur = NULL;
+static struct releaser *rl_stuck[MAXSTUCK];
+static int rl_nstuck = 0;
+static long release_timeouts = 0;
+
+static void *releaser_main(void *arg) {
+  struct releaser *r = arg;
+  pthread_mutex_lock(&r->mu);
+  for (;;) {
+    while (r->state != 1) pthread_cond_wait(&r->cv, &r->mu);
+    int pfd = r->pfd;
+    pthread_mutex_unlock(&r->mu);
+    for (int i = 0; i < 50; i++) {
+      if (syscall(SYS_process_mrelease, pfd, 0) == 0) break;
+      if (errno != EINVAL) break;   /* EINVAL until the task is actually exiting; ENOSYS on old kernels */
+      usleep(10000);
+    }
+    pthread_mutex_lock(&r->mu);
+    r->state = 2;
+    if (r->abandoned) { close(pfd); r->finished = 1; pthread_mutex_unlock(&r->mu); return NULL; }
+    pthread_cond_signal(&r->cv);
+  }
+}
+
+static struct releaser *releaser_new(void) {
+  struct releaser *r = calloc(1, sizeof *r);
+  if (!r) return NULL;
+  pthread_condattr_t ca;
+  pthread_condattr_init(&ca);
+  pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+  pthread_mutex_init(&r->mu, NULL);
+  pthread_cond_init(&r->cv, &ca);
+  pthread_condattr_destroy(&ca);
+  sigset_t all, old;   /* signals stay with the main thread */
+  sigfillset(&all);
+  pthread_sigmask(SIG_BLOCK, &all, &old);
+  pthread_attr_t at;
+  pthread_attr_init(&at);
+  pthread_attr_setstacksize(&at, RD_STACK);
+  int e = pthread_create(&r->th, &at, releaser_main, r);
+  pthread_attr_destroy(&at);
+  pthread_sigmask(SIG_SETMASK, &old, NULL);
+  if (e != 0) { pthread_cond_destroy(&r->cv); pthread_mutex_destroy(&r->mu); free(r); return NULL; }
+  return r;
+}
+
+/* process_mrelease on pfd (the victim has its SIGKILL). 0 = the call returned or was not made: the caller closes pfd.
+ * 1 = it did not return within the limit: its thread keeps pfd and closes it. Not made when MAXSTUCK releases wait or
+ * no thread could be made. */
+static int timed_release(int pfd, const struct proc *v) {
+  int pid = v->pid;
+  static int warned = 0;
+  for (int i = 0; i < rl_nstuck; ) {   /* threads whose call came back after all */
+    struct releaser *s = rl_stuck[i];
+    pthread_mutex_lock(&s->mu);
+    int fin = s->finished;
+    pthread_mutex_unlock(&s->mu);
+    if (!fin) { i++; continue; }
+    pthread_join(s->th, NULL);
+    pthread_cond_destroy(&s->cv);
+    pthread_mutex_destroy(&s->mu);
+    free(s);
+    rl_stuck[i] = rl_stuck[--rl_nstuck];
+  }
+  if (rl_nstuck >= MAXSTUCK) return 0;
+  if (!rl_cur && !(rl_cur = releaser_new())) {
+    if (!warned) { syslog(LOG_ERR, "cannot start the release thread: memory of a killed process is freed when it ends, not sooner"); warned = 1; }
+    return 0;
+  }
+  struct releaser *r = rl_cur;
+  struct timespec until;
+  clock_gettime(CLOCK_MONOTONIC, &until);
+  until.tv_sec += read_timeout_ms / 1000;
+  until.tv_nsec += (read_timeout_ms % 1000) * 1000000L;
+  if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+  pthread_mutex_lock(&r->mu);
+  r->pfd = pfd;
+  r->state = 1;
+  pthread_cond_signal(&r->cv);
+  int e = 0;
+  while (r->state != 2 && e == 0) e = pthread_cond_timedwait(&r->cv, &r->mu, &until);
+  if (r->state != 2) {
+    r->abandoned = 1;
+    r->pid = v->pid;
+    r->start = v->start;
+    rl_stuck[rl_nstuck++] = r;
+    rl_cur = NULL;
+    release_timeouts++;
+    pthread_mutex_unlock(&r->mu);
+    syslog(LOG_WARNING, "pid %d: its memory was not released within %ld ms after the kill (its memory map is locked: a process stuck in the kernel); the kernel frees it when that ends",
+           pid, read_timeout_ms);
+    return 1;
+  }
+  r->state = 0;
+  pthread_mutex_unlock(&r->mu);
+  return 0;
+}
+
+/* 1 = p was killed and the release of its memory still waits (same pid and start time: a reused pid is not it) */
+static int release_waits(const struct proc *p) {
+  for (int i = 0; i < rl_nstuck; i++) {
+    struct releaser *s = rl_stuck[i];
+    if (s->pid != p->pid || s->start != p->start) continue;
+    pthread_mutex_lock(&s->mu);
+    int fin = s->finished;
+    pthread_mutex_unlock(&s->mu);
+    if (!fin) return 1;
+  }
+  return 0;
+}
 
 /* After pidfd_open: is the process behind pid still the victim the scan chose? The pidfd holds whatever process had
  * the pid when it was opened; if that process has the scan's start time, it is the same one (start times only grow,
@@ -583,13 +1039,7 @@ static int do_kill(const struct proc *v) {
   if (pfd < 0) return -1;   /* gone already, or no pidfd: never fall back to kill(pid), the number may be reused */
   if (!still_victim(v)) { close(pfd); return -2; }
   int r = (int)syscall(SYS_pidfd_send_signal, pfd, SIGKILL, NULL, 0);
-  if (r == 0) {
-    for (int i = 0; i < 50; i++) {
-      if (syscall(SYS_process_mrelease, pfd, 0) == 0) break;
-      if (errno != EINVAL) break;   /* EINVAL until the task is actually exiting; ENOSYS on old kernels */
-      usleep(10000);
-    }
-  }
+  if (r == 0 && timed_release(pfd, v)) return r;   /* the release still waits: its thread closes the pidfd */
   close(pfd);
   return r;
 }
@@ -640,9 +1090,11 @@ static void write_status(const struct mem *m, long thr_kb, long below_ms, const 
   if (!f) return;
   fprintf(f, "time=%s\nepoch=%ld\npid=%d\nversion=%s\nmode=%s\nMemTotal_kB=%ld\nMemAvailable_kB=%ld\nARC_kB=%ld\n"
              "ARC_reclaimable_kB=%ld\navailable_kB=%ld\nthreshold_kB=%ld\nmin_pct=%ld\nmin_mb=%ld\nsustain_s=%ld\n"
-             "min_victim_mb=%ld\nbelow_ms=%ld\nkills=%ld\nwould_kills=%ld\nlast=%s\n",
+             "min_victim_mb=%ld\nbelow_ms=%ld\nkills=%ld\nwould_kills=%ld\nlast=%s\nproc_read_timeouts=%ld\nproc_reads_waiting=%d\n"
+             "ident_cached=%d\nident_unknown=%d\nident_aged=%d\nident_remembered=%d\nrelease_timeouts=%ld\nreleases_waiting=%d\n",
           ts, (long)time(NULL), getpid(), VERSION, enforce ? "enforce" : "observe", m->total_kb, m->avail_kb, m->arc_kb,
-          m->arc_free_kb, m->eff_kb, thr_kb, min_pct, min_mb, sustain_s, min_victim_mb, below_ms, kills, would, last);
+          m->arc_free_kb, m->eff_kb, thr_kb, min_pct, min_mb, sustain_s, min_victim_mb, below_ms, kills, would, last,
+          read_timeouts, rd_nstuck, ident_cached, ident_unknown, ident_aged, nidc, release_timeouts, rl_nstuck);
   if (fclose(f) != 0 || rename(tmp, path) != 0) unlink(tmp);
 }
 
@@ -693,16 +1145,17 @@ static long num(const char *s, int *bad) {
 static void usage(void) {
   fprintf(stderr, "usage: bulkhead-oomd --mode observe|enforce [--min-pct N] [--min-mb N] [--sustain S] [--interval-ms N]\n"
                   "       [--min-victim-mb N] [--state-dir DIR] [--protect comm,...] [--protect-ident EXE|N=ARG|ppid=1;...] [--pool-ident EXE|ppid=1;...]\n"
-                  "       [--protect-tree EXE|N=ARG;...] [--protect-cgroup /prefix,...] [--proc-root DIR] [--once]\n");
+                  "       [--protect-tree EXE|N=ARG;...] [--protect-cgroup /prefix,...] [--proc-root DIR] [--read-timeout-ms N] [--once]\n"
+                  "       bulkhead-oomd --proc-reader [--proc-root DIR] [--read-timeout-ms N]\n");
 }
 
 int main(int argc, char **argv) {
-  int once = 0, bad = 0, mode_set = 0;
+  int once = 0, bad = 0, mode_set = 0, reader_mode = 0;
   static struct option opts[] = {
     {"min-pct", 1, 0, 'p'}, {"min-mb", 1, 0, 'm'}, {"sustain", 1, 0, 's'}, {"interval-ms", 1, 0, 'i'},
     {"mode", 1, 0, 'M'}, {"state-dir", 1, 0, 'd'}, {"protect", 1, 0, 'P'}, {"protect-ident", 1, 0, 'I'},
     {"protect-cgroup", 1, 0, 'C'}, {"protect-tree", 1, 0, 'T'}, {"pool-ident", 1, 0, 'L'}, {"min-victim-mb", 1, 0, 'v'}, {"proc-root", 1, 0, 'r'}, {"once", 0, 0, 'o'},
-    {"version", 0, 0, 'V'}, {0, 0, 0, 0}};
+    {"read-timeout-ms", 1, 0, 't'}, {"proc-reader", 0, 0, 'R'}, {"version", 0, 0, 'V'}, {0, 0, 0, 0}};
   int c;
   while ((c = getopt_long(argc, argv, "", opts, NULL)) != -1) {
     switch (c) {
@@ -725,11 +1178,19 @@ int main(int argc, char **argv) {
       case 'L': parse_idents(optarg, pool_idents, &npool, &bad); break;
       case 'r': proc_root = optarg; break;
       case 'o': once = 1; break;
+      case 't': read_timeout_ms = num(optarg, &bad); break;
+      case 'R': reader_mode = 1; break;
       case 'V': printf("bulkhead-oomd %s\n", VERSION); return 0;
       default: usage(); return 2;
     }
   }
-  if (bad || !mode_set || optind != argc || min_pct < 1 || min_pct > 50 || min_mb < 64 || min_mb > 1048576 ||
+  if (reader_mode) {   /* reads only: no memory lock, no oom_score_adj, nothing signalled */
+    if (bad || mode_set || optind != argc || read_timeout_ms < 50 || read_timeout_ms > 10000) { usage(); return 2; }
+    signal(SIGPIPE, SIG_IGN);
+    openlog("bulkhead-oomd", LOG_PID, LOG_DAEMON);
+    return reader_loop();
+  }
+  if (bad || !mode_set || optind != argc || read_timeout_ms < 50 || read_timeout_ms > 10000 || min_pct < 1 || min_pct > 50 || min_mb < 64 || min_mb > 1048576 ||
       sustain_s < 0 || sustain_s > 600 || interval_ms < 100 || interval_ms > 10000 || min_victim_mb < 0 ||
       min_victim_mb > 1048576) {
     fprintf(stderr, "bulkhead-oomd: missing --mode or a value out of range\n");
@@ -755,6 +1216,8 @@ int main(int argc, char **argv) {
   sigaction(SIGTERM, &sa, NULL);
   sigaction(SIGINT, &sa, NULL);
   if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) syslog(LOG_WARNING, "mlockall failed: %s", strerror(errno));
+  rd_cur = reader_new();   /* now, not at the first scan: that one runs when memory is short */
+  if (enforce) rl_cur = releaser_new();   /* likewise: the first kill comes when memory is short */
   /* never pick ourselves; the kernel OOM killer should not either */
   int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
   if (fd >= 0) { if (write(fd, "-1000", 5) < 0) syslog(LOG_WARNING, "cannot set own oom_score_adj"); close(fd); }
@@ -768,11 +1231,13 @@ int main(int argc, char **argv) {
          VERSION, thr_kb / 1024, min_pct, thr_pct_kb / 1024, min_mb, sustain_s,
          enforce ? "ENFORCE (kills)" : "observe (logs what it would kill, kills nothing)");
 
-  long below_ms = 0, since_status = 1L << 30, since_note = 1L << 30, kills = 0, would = 0;
+  test_grace();
+  long below_ms = 0, since_status = 1L << 30, since_note = 1L << 30, since_warm = 1L << 30, kills = 0, would = 0;
   char last[400] = "none";
   static struct proc top[TOPN + 1];
   while (!stop_flag) {
     if (read_mem(&m) < 0) { usleep((useconds_t)interval_ms * 1000); continue; }
+    if (since_warm >= 30000) { warm(); since_warm = 0; }
     if (m.eff_kb < thr_kb) below_ms += interval_ms; else below_ms = 0;
     if (below_ms > 0 && below_ms >= sustain_s * 1000) {
       struct proc v;
@@ -826,9 +1291,13 @@ int main(int argc, char **argv) {
       }
     }
     if (since_status >= 5000) { write_status(&m, thr_kb, below_ms, last, kills, would); since_status = 0; }
+#ifdef OOMD_TEST
+    if (once && test_rescan()) { since_note = since_warm = 1L << 30; continue; }
+#endif
     if (once) break;
     usleep((useconds_t)interval_ms * 1000);
     since_status += interval_ms;
+    if (since_warm < (1L << 30)) since_warm += interval_ms;
     if (since_note < (1L << 30)) since_note += interval_ms;
   }
   write_status(&m, thr_kb, below_ms, last, kills, would);

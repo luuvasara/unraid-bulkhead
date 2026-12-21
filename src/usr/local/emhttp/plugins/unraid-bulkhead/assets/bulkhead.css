@@ -47,3 +47,17 @@ table.bh-settings th.bh-h { padding-top: 16px; }
 table.bh-settings { table-layout: fixed; }
 table.bh-settings td.bh-hint, table.bh-settings td:last-child { white-space: normal; overflow-wrap: anywhere; }
 table.bh-settings select { width: auto; min-width: 10em; max-width: 22em; }
+/* Web GUI workers: one fact per row (fact, value, where it was read). On a narrow screen the three cells stack. */
+.bh-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+table.bh-facts th[scope=row] { width: 17em; }
+/* Unraid's own sheet sets white-space: nowrap, height 2.6rem and line-height 2.6rem on every tbody td; these cells hold
+   sentences: they wrap, and their height follows the text (a fixed height overlaps the next row once cells are blocks) */
+table.bh-facts tbody td { white-space: normal; overflow-wrap: anywhere; height: auto; line-height: 1.5; padding-top: .45em; padding-bottom: .45em; }
+table.bh-facts td.bh-source { width: 38%; font-size: .85em; }
+table.bh-facts td.bh-lvl-watch-text { color: var(--bh-watch); font-weight: 600; }
+@media (max-width: 700px) {
+  table.bh-facts thead { display: none; }
+  table.bh-facts tr, table.bh-facts th[scope=row], table.bh-facts td, table.bh-facts td.bh-source { display: block; width: auto; }
+  table.bh-facts th[scope=row] { border-bottom: 0; padding-bottom: 0; }
+  table.bh-facts td:not(.bh-source) { border-bottom: 0; }
+}

@@ -31,7 +31,7 @@ const BH_IDENT = [
   'rsyslogd' => [['/usr/sbin/rsyslogd', []]],
   /* node rewrites its title: on 7.3.6 and 7.4.0 the API's argv is one string, its comm "node /usr/local" */
   'unraid-api' => [['/usr/local/bin/node', [0 => 'node /usr/local/unraid-api/dist/main.js']], ['/usr/local/bin/node', [1 => '/usr/local/unraid-api/dist/main.js']]],
-  'bulkhead' => [['/usr/bin/php', [1 => '/usr/local/sbin/bulkheadd']], ['/usr/local/sbin/bulkhead-oomd', []]],
+  'bulkhead' => [['/usr/bin/php', [1 => '/usr/local/sbin/bulkheadd']], ['/usr/local/sbin/bulkhead-oomd', []], ['/usr/local/sbin/bulkhead-procread', []]],
 ];
 /* the mover and everything it starts: a host process whose ancestor is one of these is never capped or killed.
  * Unraid runs /usr/local/sbin/mover with bash (argv[1]) and /usr/libexec/unraid/move; Mover Tuning runs
@@ -295,8 +295,100 @@ function bh_psi(): ?array {
   return $o;
 }
 
-/* Every user process: pid, ppid, comm, start (clock ticks), rss (bytes), cgroup path, argv (never stored or shown), exe. */
+/* ---------- /proc files whose read can block ---------- */
+/* /proc/PID/cmdline and /proc/PID/smaps_rollup wait for the lock on the process's memory map. A process stuck in the
+ * kernel can hold that lock for good; the read then never returns and only SIGKILL ends the reader (ps and pgrep hang
+ * on the same file). So Bulkhead's PHP code never opens these two files: bulkhead-procread (the same program as
+ * bulkhead-oomd under its own file name, so that "every process of the killer's program file" never means the reader;
+ * started with --proc-reader) reads them with a
+ * limit of 1 s per read, and this function waits at most BH_READER_WAIT s for its answer, then kills the reader.
+ * Returns [status, data]: 'ok'; 'gone' (no such process, or not readable); 'timeout' (the read did not return in
+ * time); 'nohelper' (the reader cannot be started; tried again after 30 s). After 'timeout' and 'nohelper' the content
+ * is unknown, never "empty". $close ends the reader (and the 30 s wait). */
+const BH_READER_WAIT = 3.0;
+/* reads one scan may wait for (1 s each): 3 keeps a scan with any number of stuck processes under about 3 s of
+   waiting, well inside the shortest scan interval, and still names the first stuck ones */
+const BH_SCAN_TIMEOUTS = 3;
+function bh_slow_read(int $pid, string $kind, bool $close = false): array {
+  static $h = null, $pipes = [], $buf = '', $retry = 0;
+  $end = function (bool $kill) use (&$h, &$pipes, &$buf): void {
+    foreach ($pipes as $p) if (is_resource($p)) @fclose($p);
+    if (is_resource($h)) { if ($kill) @proc_terminate($h, 9); @proc_close($h); }
+    $h = null; $pipes = []; $buf = '';
+  };
+  if ($close) { $end(false); $retry = 0; return ['gone', '']; }
+  $k = ['cmdline' => 'c', 'smaps_rollup' => 's'][$kind] ?? null;
+  if ($k === null || $pid < 1) return ['gone', ''];
+  if ($h !== null && !proc_get_status($h)['running']) $end(false);
+  if ($h === null) {
+    if (time() < $retry) return ['nohelper', ''];
+    $bin = bh_p('/usr/local/sbin/bulkhead-procread');
+    $buf = '';
+    $h = is_executable($bin) ? @proc_open([$bin, '--proc-reader', '--proc-root', bh_proc()], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes) : false;
+    if (!is_resource($h)) { $h = null; $pipes = []; $retry = time() + 30; return ['nohelper', '']; }
+    stream_set_blocking($pipes[1], false);
+  }
+  $req = "$pid $k\n";
+  if (@fwrite($pipes[0], $req) !== strlen($req) || !@fflush($pipes[0])) { $end(true); return ['timeout', '']; }
+  $deadline = microtime(true) + BH_READER_WAIT;
+  $need = null;
+  for (;;) {
+    if ($need === null && ($nl = strpos($buf, "\n")) !== false) {
+      $head = substr($buf, 0, $nl);
+      $buf = (string)substr($buf, $nl + 1);
+      if ($head === 'TIMEOUT') return ['timeout', ''];
+      if ($head === 'ERR') return ['gone', ''];
+      if (preg_match('/^OK (\d{1,5})$/', $head, $m) !== 1) break;
+      $need = (int)$m[1];
+    }
+    if ($need !== null && strlen($buf) >= $need) {
+      $data = substr($buf, 0, $need);
+      $buf = (string)substr($buf, $need);
+      return ['ok', $data];
+    }
+    $left = $deadline - microtime(true);
+    if ($left <= 0) break;
+    $r = [$pipes[1]]; $w = null; $e = null;
+    $n = @stream_select($r, $w, $e, (int)$left, (int)(($left - (int)$left) * 1000000));
+    if ($n === false) { usleep(2000); continue; }   // a signal arrived: wait again until the deadline
+    if ($n === 0) continue;
+    $c = @fread($pipes[1], 16384);
+    if ($c === false || ($c === '' && feof($pipes[1]))) break;
+    $buf .= $c;
+  }
+  $end(true);   // no answer, the reader ended, or an answer that is not one: the next read starts a new reader
+  return ['timeout', ''];
+}
+
+/* Every user process: pid, ppid, comm, start (clock ticks), rss (bytes), cgroup path, argv (never stored or shown), exe.
+ * The command line comes through bh_slow_read and may not answer ('timeout'), or the reader is missing ('nohelper').
+ * Then:
+ *   - argv_kept (that word): the command line read in an earlier scan of the SAME process (pid and start time, field
+ *     22 of /proc/PID/stat) is used, so a process keeps the role, exemption and plugin it had. A reused pid has a
+ *     later start time and inherits nothing.
+ *   - noargv (that word): it was never read. bh_unknown() is true and nothing is done with the process in either
+ *     direction: no role or plugin from arguments, not moved between cgroups, not counted in a group (bh_apply,
+ *     bh_plugin_of, bh_never_tree). What needs no command line (program file, parent, uid, namespace) works as always.
+ * One scan waits for at most BH_SCAN_TIMEOUTS reads; the processes left unread for that reason are read first in the
+ * next scan. */
+/* command lines remembered between scans, in the daemon's memory only. A server runs some hundreds to a few thousand
+   processes; 4096 covers that, and with the 4096 bytes per entry the worst case is 16 MiB. Past the cap a process is
+   not remembered (and is "never read" if it stops answering). Entries of processes that are gone are dropped at every
+   scan. */
+const BH_ARGV_CACHE = 4096;
+function &bh_scan_memory(): array {
+  static $m = ['argv' => [], 'skipped' => [], 'unk' => []];
+  return $m;
+}
+/* A never-read process is "unknown" (nothing is done with it) for BH_UNKNOWN_SCANS scans in a row, then it is handled
+   like any process whose command line is empty: by program file, parent, uid and cgroup, with no role, exemption or
+   plugin that needs an argument. 3: one scan can fall into a lock a healthy process holds for a moment; scans are at
+   least 10 s apart (SCAN_INTERVAL minimum), so three in a row span 20 s or more, and a process unread that long is
+   the stuck kind, which does not come back on its own. Being unreadable buys that time, not a standing exemption. */
+const BH_UNKNOWN_SCANS = 3;
+function bh_unknown(array $p): bool { return ($p['noargv'] ?? '') !== '' && empty($p['noargv_old']); }
 function bh_procs(): array {
+  $mem = &bh_scan_memory();
   $out = [];
   $page = 4096;
   foreach (@scandir(bh_proc()) ?: [] as $d) {
@@ -309,18 +401,49 @@ function bh_procs(): array {
     if ($flags & 0x00200000) continue;   // kernel thread
     $cg = '';
     if (preg_match('/^0::(\S*)/m', (string)bh_read(bh_proc("$d/cgroup"), 4096), $m) === 1) $cg = $m[1];
-    $cmd = (string)bh_read(bh_proc("$d/cmdline"), 8192);
-    $argv = $cmd === '' ? [] : explode("\0", rtrim($cmd, "\0"));
     $exe = @readlink(bh_proc("$d/exe"));
     if (is_string($exe) && substr($exe, -10) === ' (deleted)') $exe = substr($exe, 0, -10);   // binary replaced by an update
     $uid = preg_match('/^Uid:\s+(\d+)\s+(\d+)/m', (string)bh_read(bh_proc("$d/status"), 8192), $um) === 1 ? [(int)$um[1], (int)$um[2]] : [-1, -1];
     $mnt = @readlink(bh_proc("$d/ns/mnt"));
     $out[(int)$d] = [
       'pid' => (int)$d, 'ppid' => (int)$f[1], 'comm' => substr($st, $l + 1, $r - $l - 1), 'start' => $f[19],
-      'rss' => (int)$f[21] * $page, 'cg' => $cg === '' ? '/' : $cg, 'argv' => $argv, 'exe' => $exe === false ? '' : $exe,
-      'uid' => $uid, 'mnt' => $mnt === false ? '' : $mnt,
+      'rss' => (int)$f[21] * $page, 'cg' => $cg === '' ? '/' : $cg, 'argv' => [], 'exe' => $exe === false ? '' : $exe,
+      'uid' => $uid, 'mnt' => $mnt === false ? '' : $mnt, 'noargv' => '', 'argv_kept' => '',
     ];
   }
+  /* the command lines, after the start times: an answer is never filed under a later process with the same pid.
+     First the processes the last scan had no time for, so that the same ones are not left out scan after scan. */
+  $order = [];
+  foreach ($out as $pid => $p) if (($mem['skipped'][$pid] ?? null) === $p['start']) $order[] = $pid;
+  foreach ($out as $pid => $p) if (($mem['skipped'][$pid] ?? null) !== $p['start']) $order[] = $pid;
+  $waited = 0;
+  $keep = $skipped = $unk = [];
+  foreach ($order as $pid) {
+    $start = $out[$pid]['start'];
+    if ($waited >= BH_SCAN_TIMEOUTS) { [$how, $cmd] = ['timeout', '']; $skipped[$pid] = $start; }
+    else {
+      $t0 = microtime(true);
+      [$how, $cmd] = bh_slow_read($pid, 'cmdline');
+      /* only a read that really waited counts: a pid the reader already knows as stuck is refused at once, for free */
+      if ($how === 'timeout' && microtime(true) - $t0 >= 0.5) $waited++;
+    }
+    if ($how === 'ok') {
+      if (strlen($cmd) <= 4096 && count($keep) < BH_ARGV_CACHE) $keep[$pid] = [$start, $cmd];
+    } elseif ($how === 'timeout' || $how === 'nohelper') {
+      $c = $mem['argv'][$pid] ?? null;
+      if ($c !== null && $c[0] === $start) { $cmd = $c[1]; $keep[$pid] = $c; $out[$pid]['argv_kept'] = $how; }
+      else {
+        $out[$pid]['noargv'] = $how;
+        $u = $mem['unk'][$pid] ?? null;
+        $unk[$pid] = $u !== null && $u[0] === $start ? [$start, $u[1] + 1] : [$start, 1];   // same pid, other start: counted from 1
+        if ($unk[$pid][1] >= BH_UNKNOWN_SCANS) $out[$pid]['noargv_old'] = true;
+      }
+    }
+    $out[$pid]['argv'] = $cmd === '' ? [] : explode("\0", rtrim($cmd, "\0"));
+  }
+  $mem['argv'] = $keep;   // only processes seen in this scan: the gone are dropped here
+  $mem['skipped'] = $skipped;
+  $mem['unk'] = $unk;   // only processes unread in this scan: one answer, or the process ending, starts the count over
   return $out;
 }
 
@@ -379,6 +502,284 @@ function bh_php_fpm_pool(array $procs): ?array {
   foreach ($procs as $p) if ($p['ppid'] === $master && $p['exe'] === '/usr/sbin/php-fpm' && bh_host_root($p)) { $n++; $rss += $p['rss']; }
   $max = preg_match('/^\s*pm\.max_children\s*=\s*(\d+)\s*$/m', (string)bh_read(bh_p('/etc/php-fpm.d/www.conf'), 262144), $m) ? (int)$m[1] : 0;
   return ['workers' => $n, 'max' => $max, 'rss' => $rss];
+}
+/* ---------- Web GUI workers: the php-fpm pool that answers every web GUI request ---------- */
+/* Sampled by the daemon every BH_WEBGUI_EVERY s into webgui.json (RAM, per boot). Nothing here asks php-fpm itself:
+ * when every worker is busy a status request would wait in the same queue. Sources: /proc (stat, exe), the pool's
+ * config file, `ss -xl` for the listen queue, /var/log/syslog* for php-fpm's own line, and smaps_rollup through cat
+ * under a time limit. "held" = requests waited on every sample for BH_WEBGUI_HELD s or longer; anything shorter is a burst. */
+const BH_WEBGUI_EVERY = 5;
+const BH_WEBGUI_HELD = 60;
+const BH_WEBGUI_PASS = 4.0;   // seconds one memory pass may take in all: under the 5 s between samples, so no sample is skipped for it
+const BH_WEBGUI_READ = 1.0;   // seconds one read of a worker's smaps_rollup may take; a healthy read takes milliseconds
+const BH_FPM_EXE = '/usr/sbin/php-fpm';
+const BH_FPM_CONF = '/etc/php-fpm.d/www.conf';
+
+/* Run a program with a time limit; stdout, or null when it cannot start, fails, or does not finish in time (then it is killed). */
+/* A program that did not finish is sent SIGKILL and NOT waited for: a read stuck inside the kernel may not die, and a
+   wait for it would hang the caller. Its handle is kept and looked at without waiting on later calls; with
+   BH_EXEC_PARKED of them still alive no further program is started (null), so stuck ones cannot pile up without bound:
+   8 covers the three reads one memory pass may lose plus one stuck ss over two passes. */
+const BH_EXEC_PARKED = 8;
+function bh_exec_timed(array $argv, float $sec, int $max = 1048576): ?string {
+  static $parked = [];
+  foreach ($parked as $i => $h) if (!proc_get_status($h)['running']) { proc_close($h); unset($parked[$i]); }   // ended: proc_close returns at once
+  if (count($parked) >= BH_EXEC_PARKED) return null;
+  $p = @proc_open($argv, [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+  if (!is_resource($p)) return null;
+  stream_set_blocking($pipes[1], false);
+  $out = ''; $deadline = microtime(true) + $sec; $eof = false;
+  while (!$eof && strlen($out) < $max) {
+    $left = $deadline - microtime(true);
+    if ($left <= 0) break;
+    $r = [$pipes[1]]; $w = null; $e = null;
+    $n = @stream_select($r, $w, $e, (int)$left, (int)(($left - (int)$left) * 1000000));
+    if ($n === false) { usleep(2000); continue; }
+    if ($n === 0) continue;
+    $c = @fread($pipes[1], 65536);
+    if ($c === false || ($c === '' && feof($pipes[1]))) $eof = true; else $out .= $c;
+  }
+  fclose($pipes[1]);
+  if (!$eof) { @proc_terminate($p, 9); $parked[] = $p; return null; }
+  return proc_close($p) === 0 ? $out : null;
+}
+
+/* [limit, socket path] from the pool's config file; limit 0 = not found */
+function bh_webgui_conf(): array {
+  $c = (string)bh_read(bh_p(BH_FPM_CONF), 262144);
+  $max = preg_match('/^\s*pm\.max_children\s*=\s*(\d+)\s*$/m', $c, $m) === 1 ? (int)$m[1] : 0;
+  $sock = preg_match('/^\s*listen\s*=\s*(\/\S+)\s*$/m', $c, $m) === 1 ? $m[1] : '/var/run/php-fpm.sock';
+  return [$max, $sock];
+}
+
+/* The master (pid file, checked: program file php-fpm, parent pid 1; else found by those two facts) and its workers:
+   [master pid, [worker pids]] or null when no master runs. Reads only stat and the exe link, never a command line. */
+function bh_webgui_workers(): ?array {
+  $ppid = [];
+  foreach (@scandir(bh_proc()) ?: [] as $d) {
+    if (!ctype_digit($d)) continue;
+    $st = bh_read(bh_proc("$d/stat"), 4096);
+    if ($st === null || ($rp = strrpos($st, ')')) === false) continue;
+    $f = explode(' ', trim(substr($st, $rp + 1)));
+    if (isset($f[1])) $ppid[(int)$d] = (int)$f[1];
+  }
+  $isFpm = fn(int $p) => @readlink(bh_proc("$p/exe")) === BH_FPM_EXE;
+  $master = (int)trim((string)bh_read(bh_p('/var/run/php-fpm.pid'), 32));
+  if (!($master > 1 && ($ppid[$master] ?? -1) === 1 && $isFpm($master))) {
+    $master = 0;
+    foreach ($ppid as $p => $pp) if ($pp === 1 && $isFpm($p)) { $master = $p; break; }
+  }
+  if ($master === 0) return null;
+  $w = [];
+  foreach ($ppid as $p => $pp) if ($pp === $master && $isFpm($p)) $w[] = $p;
+  return [$master, $w];
+}
+
+/* Requests waiting for a worker: Recv-Q of the pool's listening socket. [count or null, why not] */
+function bh_webgui_queue(string $sock): array {
+  $ss = null;
+  foreach (['/usr/sbin/ss', '/sbin/ss', '/usr/bin/ss', '/bin/ss'] as $c) if (is_executable(bh_p($c))) { $ss = bh_p($c); break; }
+  if ($ss === null) return [null, 'the ss program was not found'];
+  $out = bh_exec_timed([$ss, '-xl'], 3.0);
+  if ($out === null) return [null, 'ss -xl failed or took longer than 3 s'];
+  foreach (explode("\n", $out) as $l) {
+    if (preg_match('/^u_str\s+LISTEN\s+(\d+)\s+\d+\s+(\S+)\s/', $l, $m) === 1 && $m[2] === $sock) return [(int)$m[1], ''];
+  }
+  return [null, "ss -xl lists no listening socket $sock"];
+}
+
+/* Count php-fpm's "server reached max_children setting" lines in /var/log/syslog and its rotated copies: everything
+   once, then only what was added (file identity + offset). Only the count and the time of the last line are kept. */
+function bh_webgui_logcount(array &$lg): void {
+  $f = bh_p('/var/log/syslog');
+  $scan = function (string $file, int $from) use (&$lg): ?int {
+    $h = @fopen($file, 'r');
+    if ($h === false) return null;
+    if ($from > 0 && fseek($h, $from) !== 0) { fclose($h); return null; }
+    $off = $from;
+    while (($l = fgets($h, 16384)) !== false) {
+      if (substr($l, -1) !== "\n") { if (strlen($l) < 16383) break; $off += strlen($l); continue; }   // a half-written last line waits for the next pass
+      $off += strlen($l);
+      if (strpos($l, 'max_children') === false || preg_match('/php-fpm\[\d+\]: .*server reached (?:pm\.)?max_children setting/', $l) !== 1) continue;
+      $lg['count']++;
+      $lg['last'] = preg_match('/^([A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)/', $l, $m) === 1 ? $m[1] : '';
+    }
+    fclose($h);
+    return $off;
+  };
+  clearstatcache(true, $f);
+  $st = @stat($f);
+  if ($st === false) { $lg['err'] = '/var/log/syslog cannot be read'; return; }
+  $lg['err'] = '';
+  $rotated = array_values(array_filter(glob("$f.*") ?: [], fn($r) => preg_match('/\.\d+$/', $r) === 1));
+  usort($rotated, fn($a, $b) => (int)substr(strrchr($b, '.'), 1) <=> (int)substr(strrchr($a, '.'), 1));   // oldest first
+  if (($lg['ino'] ?? 0) === 0) {
+    foreach ($rotated as $r) $scan($r, 0);
+    $lg['skipped'] = count(glob("$f.*") ?: []) - count($rotated);   // compressed copies are not read
+    $lg['off'] = 0;
+  } elseif ($lg['ino'] !== $st['ino'] || $st['size'] < $lg['off']) {
+    /* rotated: the rest of the old file, found by its identity, then every copy rotated after it (more than one
+       rotation since the last pass, ex. after the daemon was stopped for a while), then the new file from its start */
+    $found = false;
+    foreach ($rotated as $r) {
+      if ($found) { $scan($r, 0); continue; }
+      $rs = @stat($r);
+      if ($rs !== false && $rs['ino'] === $lg['ino'] && $rs['size'] >= $lg['off']) { $scan($r, $lg['off']); $found = true; }
+    }
+    $lg['off'] = 0;
+  }
+  $lg['ino'] = $st['ino'];
+  $end = $scan($f, $lg['off']);
+  if ($end === null) $lg['err'] = '/var/log/syslog cannot be read'; else $lg['off'] = $end;
+}
+
+/* One sample. $deep: also measure memory (PSS) and read the log (the daemon does that once a minute). */
+function bh_webgui_sample(?int $now = null, bool $deep = false): array {
+  $now ??= time();
+  $boot = trim((string)bh_read(bh_proc('sys/kernel/random/boot_id'), 64));
+  $s = bh_read_json(bh_state('webgui.json'), 1048576);
+  if (!is_array($s) || ($s['v'] ?? 0) !== 1 || ($s['boot'] ?? null) !== $boot) {
+    $s = ['v' => 1, 'boot' => $boot, 'since' => $now, 't' => 0, 'samples' => 0, 'peak' => 0, 'peak_t' => 0, 'at_limit' => 0,
+          'queue_max' => 0, 'queue_max_t' => 0, 'wait_since' => 0, 'ep' => null, 'last_ep' => null, 'episodes' => 0, 'held_episodes' => 0,
+          'pss' => null, 'pss_max_seen' => 0, 'log' => ['ino' => 0, 'off' => 0, 'count' => 0, 'last' => '', 'err' => '', 'skipped' => 0]];
+    $deep = true;
+  }
+  $closeEp = function (int $end) use (&$s): void {
+    if ($s['ep'] === null) return;
+    $s['ep']['end'] = $end;
+    $s['last_ep'] = $s['ep']; $s['ep'] = null;
+    $s['episodes']++;
+    if ($s['last_ep']['wait_s'] >= BH_WEBGUI_HELD) $s['held_episodes']++;
+  };
+  /* the daemon was not sampling for a while: what happened in between is unknown, so nothing continues across the gap */
+  if ($s['t'] > 0 && $now - $s['t'] > 6 * BH_WEBGUI_EVERY) { $closeEp($s['t']); $s['wait_since'] = 0; }
+  [$limit, $sock] = bh_webgui_conf();
+  $w = bh_webgui_workers();
+  $n = $w === null ? 0 : count($w[1]);
+  [$q, $qerr] = $w === null ? [null, 'php-fpm is not running'] : bh_webgui_queue($sock);
+  $s['t'] = $now; $s['samples']++;
+  $s['limit'] = $limit; $s['sock'] = $sock; $s['master'] = $w[0] ?? 0; $s['workers'] = $n; $s['queue'] = $q; $s['queue_err'] = $qerr;
+  if ($n > $s['peak']) { $s['peak'] = $n; $s['peak_t'] = $now; }
+  $atLimit = $limit > 0 && $n >= $limit;
+  if ($atLimit) $s['at_limit']++;
+  if ($q !== null && $q > $s['queue_max']) { $s['queue_max'] = $q; $s['queue_max_t'] = $now; }
+  $waiting = $q !== null && $q > 0;
+  if ($waiting) { if ($s['wait_since'] === 0) $s['wait_since'] = $now; } else $s['wait_since'] = 0;
+  if ($atLimit || $waiting) {
+    if ($s['ep'] === null) $s['ep'] = ['start' => $now, 'end' => 0, 'reached' => false, 'wait_s' => 0, 'queue_max' => 0, 'workers_max' => 0];
+    $s['ep']['last'] = $now;
+    $s['ep']['reached'] = $s['ep']['reached'] || $atLimit;
+    $s['ep']['workers_max'] = max($s['ep']['workers_max'], $n);
+    $s['ep']['queue_max'] = max($s['ep']['queue_max'], (int)$q);
+    if ($waiting) $s['ep']['wait_s'] = max($s['ep']['wait_s'], $now - $s['wait_since']);
+  } else $closeEp($now);
+  $s['held'] = $s['wait_since'] > 0 && $now - $s['wait_since'] >= BH_WEBGUI_HELD;
+  if ($deep) {
+    bh_webgui_logcount($s['log']);
+    if ($w !== null && $n > 0) {
+      $sum = 0; $max = 0; $got = 0; $bad = 0; $why = '';
+      $until = microtime(true) + BH_WEBGUI_PASS;
+      foreach (array_slice($w[1], 0, 512) as $pid) {
+        if (microtime(true) >= $until) { $why = $why !== '' ? $why : 'budget'; break; }   // slow reads that each stay under the limit: the sample every 5 s comes first
+        /* cat under a time limit, never a read by the daemon itself: this file can stop answering for good when the
+           worker is stuck inside the kernel, and a daemon that waits for it would stop sampling */
+        $file = bh_proc("$pid/smaps_rollup");
+        if (!@file_exists($file)) continue;   // the worker ended since it was counted
+        $txt = bh_exec_timed(['/bin/cat', '--', $file], BH_WEBGUI_READ, 65536);
+        if ($txt !== null && preg_match('/^Pss:\s+(\d+) kB/m', $txt, $m) === 1) { $b = (int)$m[1] * 1024; $sum += $b; $max = max($max, $b); $got++; }
+        elseif ($txt === null && @file_exists($file)) { $bad++; $why = 'timeout'; if ($bad >= 3) break; }   // a stuck pool: stop, do not wait once per worker
+      }
+      if ($got > 0) { $s['pss'] = ['t' => $now, 'n' => $got, 'of' => $n, 'avg' => intdiv($sum, $got), 'max' => $max, 'total' => $sum, 'unread' => $bad, 'why' => $why]; $s['pss_max_seen'] = max($s['pss_max_seen'], $max); }
+      elseif ($bad > 0) $s['pss'] = ['t' => $now, 'n' => 0, 'of' => $n, 'avg' => 0, 'max' => 0, 'total' => 0, 'unread' => $bad, 'why' => $why];
+    }
+  }
+  bh_write_json(bh_state('webgui.json'), $s);
+  return $s;
+}
+
+/* worker sizes are a few MiB: one decimal below 100 MiB */
+function bh_fmt1(int $b): string { return $b >= BH_MiB && $b < 100 * BH_MiB ? sprintf('%.1f MiB', $b / BH_MiB) : bh_fmt($b); }
+
+function bh_dur(int $sec): string {
+  if ($sec < 120) return "$sec s";
+  if ($sec < 7200) return intdiv($sec, 60) . ' min';
+  return round($sec / 3600, 1) . ' h';
+}
+
+/* The "Web GUI workers" block of the status page: rows of [label, value, source], one fact per row, each with the
+   place it was read from. $fpm: fpm_get_status() of the pool when the caller runs inside php-fpm (the page does). */
+function bh_webgui_view(?array $fpm = null, ?int $now = null): array {
+  $now ??= time();
+  $s = bh_read_json(bh_state('webgui.json'), 1048576);
+  $d = fn(int $t) => date('Y-m-d H:i:s', $t);
+  $rows = [];
+  if (!is_array($s) || ($s['v'] ?? 0) !== 1 || ($s['boot'] ?? '') !== trim((string)bh_read(bh_proc('sys/kernel/random/boot_id'), 64)))
+    return ['state' => 'nodata', 'rows' => [['Samples', 'none yet', 'The Bulkhead daemon counts the workers every ' . BH_WEBGUI_EVERY . ' s while it runs; ' . bh_state('webgui.json')]]];
+  $age = $now - (int)$s['t'];
+  $stale = $age > 6 * BH_WEBGUI_EVERY;
+  $proc = '/proc: processes of ' . BH_FPM_EXE . ' whose parent is the php-fpm master (/var/run/php-fpm.pid)';
+  $every = 'counted every ' . BH_WEBGUI_EVERY . ' s since ' . $d((int)$s['since']);
+  $rows[] = ['Last sample', $stale ? bh_dur($age) . ' ago: the numbers below are old (is the Bulkhead daemon running?)' : "$age s ago", bh_state('webgui.json') . ', written by the Bulkhead daemon'];
+  $limit = (int)$s['limit'];
+  $rows[] = ['Limit', $limit > 0 ? "$limit workers" : 'not found', 'pm.max_children in ' . BH_FPM_CONF];
+  $rows[] = ['Workers now', $s['master'] ? (string)$s['workers'] . ($limit > 0 ? " of $limit" : '') . ' (busy and idle ones)' : 'php-fpm is not running', $proc];
+  $rows[] = ['Most workers seen', $s['peak'] > 0 ? $s['peak'] . ' on ' . $d((int)$s['peak_t']) : '0', "$proc, $every; a peak shorter than " . BH_WEBGUI_EVERY . ' s can be missed'];
+  $rows[] = ['Samples at the limit', number_format((int)$s['at_limit']) . ' of ' . number_format((int)$s['samples']), "$proc, $every"];
+  if ($fpm !== null && isset($fpm['max-children-reached'])) {
+    $rows[] = ['Limit reached, counted by php-fpm', $fpm['max-children-reached'] . ' times since php-fpm started' . (isset($fpm['start-time']) ? ' (' . $d((int)$fpm['start-time']) . ')' : ''), 'fpm_get_status(): max-children-reached, asked by this page'];
+  }
+  $lg = $s['log'];
+  $rows[] = ['Limit reached, lines in the system log', $lg['err'] !== '' ? 'not counted: ' . $lg['err'] : $lg['count'] . ($lg['count'] === 1 ? ' line' : ' lines') . ($lg['last'] !== '' ? ', last ' . $lg['last'] : ''),
+             '/var/log/syslog and its rotated copies: "server reached max_children setting"; php-fpm writes one line per episode, however long it lasts' . ($lg['skipped'] > 0 ? "; {$lg['skipped']} compressed copies not read" : '')];
+  $qsrc = 'ss -xl: Recv-Q of ' . $s['sock'] . ' (requests nginx handed over that no worker has taken yet)';
+  $rows[] = ['Requests waiting now', $s['queue'] === null ? 'not measured: ' . $s['queue_err'] : (string)$s['queue'], $qsrc];
+  $rows[] = ['Most requests waiting seen', $s['queue_max'] > 0 ? $s['queue_max'] . ' on ' . $d((int)$s['queue_max_t']) : '0', "$qsrc, $every"];
+  $p = $s['pss'];
+  $psrc = fn() => '/proc/PID/smaps_rollup (Pss) of ' . $p['n'] . ' of ' . $p['of'] . ' workers at ' . $d((int)$p['t']) . ', read by cat with a limit of 1 s per read';
+  if ($p === null) $rows[] = ['Memory per worker', 'not measured yet (measured once a minute while workers run)', '/proc/PID/smaps_rollup (Pss)'];
+  elseif ($p['n'] === 0) $rows[] = ['Memory per worker', "not measured: {$p['unread']} workers did not answer the read within 1 s", '/proc/PID/smaps_rollup (Pss) at ' . $d((int)$p['t']) . ', read by cat with a limit of 1 s per read'];
+  else {
+    $rows[] = ['Memory per worker', bh_fmt1($p['avg']) . ' on average, largest ' . bh_fmt1($p['max']) . ' (PSS: memory shared between workers is counted once, not once per worker)' . ($p['unread'] > 0 ? "; {$p['unread']} workers did not answer the read" : ''), $psrc()];
+    $rows[] = [$p['n'] === $p['of'] ? 'Memory of all workers' : 'Memory of the measured workers', bh_fmt1($p['total']) . ($p['n'] === $p['of'] ? '' : " ({$p['n']} of {$p['of']} workers measured)"), $psrc()];
+  }
+  if ($s['pss_max_seen'] > 0) {
+    $rows[] = ['Largest worker seen', bh_fmt1((int)$s['pss_max_seen']), '/proc/PID/smaps_rollup (Pss), measured once a minute since ' . $d((int)$s['since'])];
+  }
+  /* the estimate adds memory read now to the worker count of the last sample: only when that sample is current */
+  if ($s['pss_max_seen'] > 0 && $stale) $rows[] = ['Highest limit the memory allows', 'not worked out: the worker count is ' . bh_dur($age) . ' old', bh_state('webgui.json')];
+  elseif ($s['pss_max_seen'] > 0) {
+    $os = bh_oomd_status();
+    $fresh = isset($os['epoch'], $os['available_kB'], $os['threshold_kB']) && $now - (int)$os['epoch'] <= 30;
+    $av = $fresh ? (int)$os['available_kB'] * 1024 : (int)(bh_meminfo()['available'] ?? 0);
+    $thr = $fresh ? (int)$os['threshold_kB'] * 1024 : 0;
+    $more = intdiv(max(0, $av - $thr), (int)$s['pss_max_seen']);
+    $rows[] = ['Highest limit the memory allows', 'about ' . number_format((int)$s['workers'] + $more) . ' workers: ' . $s['workers'] . ' now + ' . number_format($more) . ' more = (' . bh_fmt($av) . ' available' . ($fresh ? ' - ' . bh_fmt($thr) . ' early-kill threshold' : '') . ') / ' . bh_fmt1((int)$s['pss_max_seen']) . ' per worker',
+               ($fresh ? bh_state('oomd.status') . ' (available_kB, threshold_kB)' : '/proc/meminfo MemAvailable (the early OOM killer is not running, so no threshold is taken off)') . ' and the largest worker seen'];
+  }
+  $rule = 'held = requests waited on every ' . BH_WEBGUI_EVERY . ' s sample for ' . BH_WEBGUI_HELD . ' s or longer; shorter is a burst. From the samples above';
+  $state = 'none';
+  $epText = function (array $e, bool $open, string $verb = 'drained in ') use ($d, $now): string {
+    $held = $e['wait_s'] >= BH_WEBGUI_HELD;
+    $len = ($open ? $now : (int)$e['end']) - (int)$e['start'];
+    $what = $e['reached'] ? 'the limit was reached' : 'requests waited below the limit';
+    return ($held ? 'held' : 'burst') . ": $what, " . ($open ? 'going on for ' . bh_dur($len) . ' since ' . $d((int)$e['start']) : $verb . bh_dur($len) . ' on ' . $d((int)$e['start']))
+      . ', most workers ' . $e['workers_max'] . ', most requests waiting ' . $e['queue_max'] . ($e['wait_s'] > 0 ? ', waiting without a break for ' . bh_dur((int)$e['wait_s']) : '');
+  };
+  if ($s['ep'] !== null && !$stale) {
+    /* the word in the text is the episode's (held once it waited 60 s without a break); the state of the block is
+       what is true now, so a pool that still sits at the limit with nothing waiting is not shown as held */
+    $state = !empty($s['held']) ? 'held' : 'burst';
+    $rows[] = ['Burst or held', $epText($s['ep'], true) . ($s['ep']['wait_s'] >= BH_WEBGUI_HELD && empty($s['held']) ? '; no request has been waiting that long right now' : ''), $rule];
+  }
+  elseif ($s['ep'] !== null) {
+    $state = 'nodata';
+    $rows[] = ['Burst or held', 'not known now: the last sample is ' . bh_dur($age) . ' old. Up to that sample: ' . $epText(['end' => (int)$s['t']] + $s['ep'], false, 'still going on after '), $rule];
+  }
+  elseif ($s['last_ep'] !== null) { $rows[] = ['Burst or held', 'now: neither. Last time: ' . $epText($s['last_ep'], false), $rule]; }
+  else $rows[] = ['Burst or held', 'neither: the limit was not reached and no request waited since ' . $d((int)$s['since']), $rule];
+  if ($s['episodes'] > 0) $rows[] = ['Episodes seen', $s['episodes'] . ' (' . ($s['episodes'] - $s['held_episodes']) . ' bursts, ' . $s['held_episodes'] . ' held)', $rule];
+  $rows[] = ['What Bulkhead does', 'It only shows these numbers: it does not change the limit and sends no notification about it. A higher limit only moves the ceiling: the same burst then starts more workers. A held pool has a cause to find: a page that takes long to answer, or a stalled server.', 'pm.max_children stays as Unraid set it'];
+  return ['state' => $state, 'rows' => $rows];
 }
 
 /* ---------- cgroups ---------- */
@@ -471,10 +872,25 @@ function bh_patterns(string $cfg): array {
  * group) count: anything in Docker, an SSH session or another group stays where it is. */
 /* a host process that is the mover or has the mover as an ancestor (64 levels at most); the ancestor must itself be a
  * host process matching an identity exactly */
+/* Signs that a never-read host process is the mover, none of them from its command line: it runs as root a program
+   the mover runs, AND (Unraid's own pid file /var/run/mover.pid names it, OR one of its children runs
+   /usr/libexec/unraid/move, the program only the mover starts). */
+function bh_mover_sign(array $p, array $procs): bool {
+  if (($p['uid'][1] ?? -1) !== 0 || !in_array($p['exe'], array_column(BH_MOVER_IDENT, 0), true)) return false;
+  if ((int)trim((string)bh_read(bh_p('/var/run/mover.pid'), 32)) === $p['pid']) return true;
+  foreach ($procs as $c) if ($c['ppid'] === $p['pid'] && $c['exe'] === '/usr/libexec/unraid/move' && bh_host_root($c)) return true;
+  return false;
+}
+
 function bh_never_tree(array $p, array $procs): bool {
   if (!bh_host_root($p)) return false;
   for ($d = 0; $d < 64; $d++) {
     if (bh_host_root($p) && bh_ident_match($p, BH_MOVER_IDENT)) return true;
+    /* a host process that runs a program the mover runs (bash, php) and was never read may be the mover. The program
+       file alone is not enough (every shell would qualify): it counts as the mover only with a second sign that needs
+       no command line, and only while it is "unknown" (BH_UNKNOWN_SCANS scans), see bh_mover_sign(). This holds for
+       the process itself ($d === 0) only: an unknown ancestor gives its descendants nothing. */
+    if ($d === 0 && bh_unknown($p) && bh_mover_sign($p, $procs)) return true;
     if ($p['ppid'] <= 1 || !isset($procs[$p['ppid']]) || $p['ppid'] === $p['pid']) return false;
     $p = $procs[$p['ppid']];
   }
@@ -483,6 +899,7 @@ function bh_never_tree(array $p, array $procs): bool {
 
 function bh_plugin_of(array $p, array $map, array $patterns, array $procs = []): ?string {
   if ($p['cg'] !== '/' && strpos($p['cg'], '/' . BH_PLUGIN_GROUP . '/') !== 0) return null;
+  if (bh_unknown($p)) return null;   // never read: not counted to a plugin and not moved (a group it is in is kept while it is there)
   if (in_array($p['comm'], BH_NEVER, true) || bh_protect_role($p, $procs) !== null || $p['pid'] === 1) return null;
   if (bh_never_tree($p, $procs)) return null;
   $argv = array_slice($p['argv'], 0, 3);
@@ -679,7 +1096,7 @@ function bh_apply(array $cfg, array $caps, ?array $procs = null): array {
   $mode = $cfg['PROTECT_MODE'];
   $reserve = (int)bh_parse_size($cfg['PROTECT_RESERVE']);
   $limit = (int)floor($total * 0.10);
-  $pr = ['mode' => $mode, 'reserve' => $reserve, 'procs' => [], 'rss' => 0, 'state' => $mode, 'why' => '', 'stats' => bh_cg_stats(BH_PROTECT_GROUP)];
+  $pr = ['mode' => $mode, 'reserve' => $reserve, 'procs' => [], 'unreadable' => [], 'rss' => 0, 'state' => $mode, 'why' => '', 'stats' => bh_cg_stats(BH_PROTECT_GROUP)];
   if ($total > 0 && $reserve > $limit) { $pr['why'] = 'Reserve ' . bh_fmt($reserve) . ' is more than 10% of RAM; ' . bh_fmt($limit) . ' is used (the kernel warns that too much protected memory leads to constant OOMs).'; $reserve = $limit; $pr['reserve'] = $reserve; }
   $hk = bh_housekeeping_cpus();
   $own = $mode === 'enforce' && bh_mkgroup($j, BH_PROTECT_GROUP);   // false also for a group of that name made by someone else
@@ -695,6 +1112,18 @@ function bh_apply(array $cfg, array $caps, ?array $procs = null): array {
   foreach ($procs as $p) {
     $role = bh_protect_role($p, $procs);
     $inGroup = $p['cg'] === '/' . BH_PROTECT_GROUP;
+    $why = ($p['noargv'] ?? '') !== '' ? $p['noargv'] : ($p['argv_kept'] ?? '');
+    $old = !empty($p['noargv_old']);
+    if ($why !== '') {
+      /* listed for the page. kept: the command line of an earlier scan is used, the process is handled as always.
+         Not kept (never read): a role its program file and parent give (sshd) stands; without one nothing is done
+         with it: not moved in or out of the group, not counted */
+      $pr['unreadable_n'] = ($pr['unreadable_n'] ?? 0) + 1;
+      if ($old) $pr['unreadable_old'] = ($pr['unreadable_old'] ?? 0) + 1;
+      elseif (!bh_unknown($p)) $pr['unreadable_kept'] = ($pr['unreadable_kept'] ?? 0) + 1;
+      if (count($pr['unreadable']) < 100) $pr['unreadable'][] = ['pid' => $p['pid'], 'comm' => $p['comm'], 'why' => $why, 'kept' => !$old && !bh_unknown($p), 'old' => $old];
+      if (bh_unknown($p) && $role === null) continue;
+    }
     if ($role === null || !bh_group_role($role)) {
       /* Everything else born in the group goes back to / at the next scan: children of emhttpd (docker, libvirt,
        * plugin scripts), php-fpm workers. Only a session forked by the protected sshd gets a minute, so that elogind
@@ -1472,8 +1901,42 @@ function bh_assessments(array $cfg, array $plan, array $cfgErrors = []): array {
     if (!empty($pr['why'])) $add('watch', $pr['why'], 'Kernel cgroup-v2 documentation on memory.min.', 'Settings: Reserve for SSH and the web GUI');
     $fp = $pr['php_fpm'] ?? null;
     if ($fp !== null) {
+      /* memory as PSS from the sampler: RSS counts the pages the workers share once per worker */
+      $wg = bh_read_json(bh_state('webgui.json'), 1048576);
+      /* the worker count of the sampler's last 5 s sample when it is fresh (this boot, under 30 s old), so this line and
+         "Workers now" in the block below say the same number; else the count of the scan this plan was made from */
+      if (is_array($wg) && ($wg['v'] ?? 0) === 1 && is_int($wg['workers'] ?? null) && $wg['workers'] >= 0
+          && ($wg['boot'] ?? '') === trim((string)bh_read(bh_proc('sys/kernel/random/boot_id'), 64))
+          && abs(time() - (int)($wg['t'] ?? 0)) <= 6 * BH_WEBGUI_EVERY) $fp['workers'] = $wg['workers'];
       $busy = $fp['max'] > 0 && $fp['workers'] >= 0.8 * $fp['max'];
-      $add($busy ? 'watch' : 'info', "Web GUI PHP workers: {$fp['workers']}" . ($fp['max'] > 0 ? " of {$fp['max']} (pm.max_children)" : '') . ', ' . bh_fmt($fp['rss']) . ' RSS.' . ($busy ? ' Near the limit: further GUI requests wait for a free worker, and the GUI stalls when none frees up.' : ''), 'Children of the php-fpm master (parent pid 1). Bulkhead\'s OOM killer judges them as one pool and never takes the master. The "reached max_children" syslog line is counted by Lookout.', '/proc/<pid>/stat, /etc/php-fpm.d/www.conf');
+      /* the measurement is of the workers of its own moment (once a minute), not of the count beside it: it is used
+         only from this boot and at most 3 min old, and the line says how many workers it covers and when */
+      $pss = is_array($wg) && ($wg['v'] ?? 0) === 1 && ($wg['pss']['n'] ?? 0) > 0
+        && ($wg['boot'] ?? '') === trim((string)bh_read(bh_proc('sys/kernel/random/boot_id'), 64))
+        && abs(time() - (int)($wg['pss']['t'] ?? 0)) <= 180 ? $wg['pss'] : null;
+      $memTxt = $pss !== null
+        ? 'memory ' . bh_fmt1((int)$pss['total']) . ' for ' . ((int)$pss['n'] < (int)$pss['of'] ? (int)$pss['n'] . ' of the ' . (int)$pss['of'] : 'the ' . (int)$pss['n']) . ' workers running at ' . date('H:i:s', (int)$pss['t']) . ' (PSS: shared memory counted once)'
+        : 'memory not measured in the last 3 min';
+      $add($busy ? 'watch' : 'info', "Web GUI PHP workers: {$fp['workers']}" . ($fp['max'] > 0 ? " of {$fp['max']} (pm.max_children)" : '') . ", $memTxt." . ($busy ? ' Near the limit: further GUI requests wait for a free worker, and the GUI stalls when none frees up.' : ''), 'Children of the php-fpm master (parent pid 1). Bulkhead\'s OOM killer judges them as one pool and never takes the master. Details: the "Web GUI workers" block on this page.', '/proc/<pid>/stat, /etc/php-fpm.d/www.conf' . ($pss !== null ? ', /proc/<pid>/smaps_rollup' : ''));
+      if (is_array($wg) && !empty($wg['held']) && abs(time() - (int)($wg['t'] ?? 0)) <= 6 * BH_WEBGUI_EVERY)
+        $add('watch', 'Web GUI requests have been waiting for a free PHP worker for ' . bh_dur(time() - (int)$wg['wait_since']) . ' (' . (int)$wg['queue'] . ' waiting now, ' . (int)$wg['workers'] . ' workers).', 'Something keeps the workers busy: a page that takes long to answer, or a stalled server. A higher limit does not help with that.', 'ss -xl: Recv-Q of ' . ($wg['sock'] ?? '/var/run/php-fpm.sock') . ', sampled every ' . BH_WEBGUI_EVERY . ' s');
+    }
+    $un = $pr['unreadable'] ?? [];
+    if ($un) {
+      $names = array_count_values(array_column($un, 'comm'));
+      arsort($names);
+      $helper = in_array('nohelper', array_column($un, 'why'), true);
+      $nAll = (int)($pr['unreadable_n'] ?? count($un));
+      $nKept = (int)($pr['unreadable_kept'] ?? 0);
+      $nOld = (int)($pr['unreadable_old'] ?? 0);
+      $nNew = $nAll - $nKept - $nOld;
+      $top = array_slice($names, 0, 5, true);
+      $add('watch', 'Unreadable (' . ($helper ? 'no reader' : 'timeout') . "): $nAll " . ($nAll === 1 ? 'process does' : 'processes do') . ' not answer when the command line is read (' . implode(', ', array_map(fn($k, $v) => "$k x$v", array_keys($top), $top)) . ($nAll > count($un) ? ', counted among the first 100' : '') . ').' . ($helper ? ' The reader program could not be started.' : '')
+        . ($nKept > 0 ? " For $nKept Bulkhead uses the command line it read earlier from the same process (same pid and start time), so " . ($nKept === 1 ? 'it keeps its' : 'they keep their') . ' role and plugin.' : '')
+        . ($nNew > 0 ? " $nNew " . ($nNew === 1 ? 'was' : 'were') . ' never read: Bulkhead leaves ' . ($nNew === 1 ? 'it' : 'them') . ' alone (not moved between groups, not counted in a group, not taken by Bulkhead\'s OOM killer when the answer would depend on the arguments). The kernel\'s own OOM killer still covers ' . ($nNew === 1 ? 'it' : 'them') . '.' : '')
+        . ($nOld > 0 ? " $nOld " . ($nOld === 1 ? 'has' : 'have') . ' not answered for ' . BH_UNKNOWN_SCANS . ' scans or more: ' . ($nOld === 1 ? 'it is' : 'they are') . ' handled by program file, parent and cgroup alone, with no role or plugin that needs an argument, and Bulkhead\'s OOM killer may take ' . ($nOld === 1 ? 'it' : 'them') . '.' : ''),
+        $helper ? 'Bulkhead reads command lines only through bulkhead-procread, so that a read that hangs cannot hang Bulkhead.' : 'The read of /proc/PID/cmdline waits for a lock inside the kernel; a process stuck there makes ps, pgrep and the web GUI hang too. Bulkhead gives each read 1 s.',
+        '/proc/<pid>/cmdline, read by bulkhead-procread');
     }
   }
   $psi = bh_psi();

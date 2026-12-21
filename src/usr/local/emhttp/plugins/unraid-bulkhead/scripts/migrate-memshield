@@ -53,8 +53,14 @@ old_pids() {
     exe=${exe% (deleted)}
     if [ "$exe" = "$OLD_OOMD" ]; then host_root "$p" && echo "$p"; continue; fi
     [ "$exe" = /usr/bin/php ] || continue
-    a1=$(tr '\0' '\n' <"$d/cmdline" 2>/dev/null | sed -n 2p)
-    [ "$a1" = "$OLD_DAEMON" ] && host_root "$p" && echo "$p"
+    # timeout: this read hangs for good on a process stuck in the kernel. With no answer in 2 s the php process counts
+    # as the old daemon only when Memshield's own pid file names it: the move then waits for it to end, or stops
+    # (cat opens the file itself: a redirect would be opened by this shell, outside the time limit)
+    if a1=$(set -o pipefail; timeout -s KILL 2 cat -- "$d/cmdline" 2>/dev/null | tr '\0' '\n' | sed -n 2p); then
+      [ "$a1" = "$OLD_DAEMON" ] && host_root "$p" && echo "$p"
+    elif [ "$(cat "$OLD_RUN/memshieldd.pid" 2>/dev/null)" = "$p" ]; then
+      host_root "$p" && echo "$p"
+    fi
   done
   return 0
 }

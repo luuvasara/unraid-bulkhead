@@ -24,7 +24,12 @@ function bh_daemon_pid(): ?int {
   $pid = (int)trim((string)bh_read(bh_run('bulkheadd.pid'), 32));
   if ($pid <= 1) return null;
   /* argv[1] exactly as bh_start runs it: a word search would also take a reused pid whose arguments only mention it */
-  $argv = explode("\0", (string)bh_read(bh_proc("$pid/cmdline"), 4096));
+  /* read through the timed reader: a direct read of cmdline can hang for good on a process stuck in the kernel.
+     No answer within the limit = not confirmed, so the caller does not signal it. */
+  [$how, $cmd] = bh_slow_read($pid, 'cmdline');
+  bh_slow_read(0, '', true);
+  if ($how !== 'ok') return null;
+  $argv = explode("\0", $cmd);
   return ($argv[1] ?? null) === bh_p('/usr/local/sbin/bulkheadd') ? $pid : null;
 }
 

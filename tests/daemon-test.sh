@@ -17,6 +17,8 @@ OOMD=$R/usr/local/sbin/bulkhead-oomd
 fail=0; n=0
 ok() { n=$((n + 1)); if eval "$1"; then echo "ok   $2"; else echo "FAIL $2"; fail=$((fail + 1)); fi; }
 oomd_pids() { for d in /proc/[0-9]*; do [ "$(readlink "$d/exe" 2>/dev/null)" = "$OOMD" ] && echo "${d#/proc/}"; done; }
+# shellcheck disable=SC2329  # called inside the ok() strings
+reader_pids() { for d in /proc/[0-9]*; do [ "$(readlink "$d/exe" 2>/dev/null)" = "$R/usr/local/sbin/bulkhead-procread" ] && echo "${d#/proc/}"; done; }
 waitfor() { for _ in $(seq 50); do eval "$1" && return 0; sleep 0.2; done; return 1; }
 cfg() { printf '%s\n' "$@" >"$R/boot/config/plugins/unraid-bulkhead/bulkhead.cfg"; }
 
@@ -41,6 +43,7 @@ ok 'waitfor "[ -n \"\$(oomd_pids)\" ] && [ \"\$(oomd_pids)\" != \"$p\" ]"' 'a ki
 out=$(php "$CLI" stop 2>&1); rc=$?
 ok '[ $rc = 0 ] && [[ $out == "bulkhead stopped"* ]]' "stop: $out"
 ok '[ -z "$(oomd_pids)" ]' 'nothing left running after stop'
+ok '[ -z "$(reader_pids)" ]' 'no reader left running after stop'
 ok '[ -s "$R/boot/config/plugins/unraid-bulkhead/diag/bulkhead-diag.tar.gz" ]' 'stop copies the history to the flash drive'
 php "$CLI" status >/dev/null; rc=$?
 ok '[ $rc = 3 ]' 'status: not running (3)'
@@ -49,9 +52,12 @@ php "$CLI" start >/dev/null
 waitfor "[ -n \"\$(oomd_pids)\" ]"
 # shellcheck disable=SC2034  # read inside the ok() strings
 old=$(oomd_pids)
+ok 'waitfor "[ -n \"\$(reader_pids)\" ]"' 'control: the running daemon has a reader of /proc files'
+ok 'waitfor "[ -s \"$R/var/lib/unraid-bulkhead/webgui.json\" ]"' 'the daemon writes the Web GUI workers samples'
 kill -9 "$(cat "$R/var/run/unraid-bulkhead/bulkheadd.pid")"
 sleep 0.5
 ok '[ -n "$old" ] && [ -d "/proc/$old" ]' 'killing the daemon hard leaves the killer'
+ok 'waitfor "[ -z \"\$(reader_pids)\" ]"' 'the reader of /proc files ends on its own when the daemon is gone'
 php "$CLI" start >/dev/null
 ok 'waitfor "[ ! -d /proc/$old ] || grep -q \"^State:.*Z\" /proc/$old/status"' 'the next start stops the old killer'
 ok 'grep -q "stopped a bulkhead-oomd left running (pid $old)" "$R/var/log/bulkhead.log"' 'and logs it'
