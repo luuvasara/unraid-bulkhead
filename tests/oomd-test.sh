@@ -247,6 +247,12 @@ if gcc -O1 -Wall -Wextra -Werror -DOOMD_TEST -DVERSION='"test"' -o "$TB" "$HERE/
   }
   r=$(pt ''); ok '[ "$r" = "alive killed killed" ]' "control: a chosen pool loses both workers, the master stays ($r)"
   r=$(pt "echo -1000 >@W2/oom_score_adj"); ok '[ "$r" = "alive killed alive" ]' "a pool worker that became protected after the scan is not signalled ($r)"
+  # a running oomd must not show the listed paths in its cmdline: rc.samba and rc.sshd test "running" with an
+  # unanchored pgrep -f /usr/sbin/smbd (or sshd), so a visible list made Samba refuse to start
+  mkdir -p "$W/cstate"
+  "$TB" --mode observe --proc-root "$P" --state-dir "$W/cstate" --protect-ident "$IDENTS" --protect-tree "$TREE" --pool-ident "$POOL" >/dev/null 2>&1 & op=$!
+  sleep 0.3; c=$(tr '\0' ' ' <"/proc/$op/cmdline" 2>&1); kill "$op"; wait "$op" 2>/dev/null
+  ok '[[ $c == *--protect-ident* && $c == *"--state-dir $W/cstate"* && $c != */usr/sbin/sshd* && $c != *age_mover* && $c != *php-fpm* ]]' "a running oomd blanks its ident lists in /proc/PID/cmdline ($c)"
 else
   ok false "the test build of bulkhead-oomd compiles: $(head -c 400 "$W/gcc.log")"
 fi

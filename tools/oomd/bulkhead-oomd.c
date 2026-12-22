@@ -1105,6 +1105,10 @@ static void split_list(const char *arg, char **out, int *n) {
     if (*t) out[(*n)++] = t;
 }
 
+/* blank an option value in our own /proc/self/cmdline once it is copied: the ident lists name daemons by full path,
+   and Unraid's rc.samba and rc.sshd count any "pgrep -f /usr/sbin/smbd" match as that daemon running */
+static void hide_arg(char *arg) { memset(arg, 0, strlen(arg)); }
+
 /* "EXE|N=ARG|N=ARG;EXE;..." -> identities; a malformed entry sets *bad */
 static void parse_idents(const char *arg, struct ident *out, int *n, int *bad) {
   char *s = strdup(arg), *save = NULL;
@@ -1172,10 +1176,10 @@ int main(int argc, char **argv) {
         break;
       case 'd': state_dir = optarg; break;
       case 'P': split_list(optarg, protect, &nprotect); break;
-      case 'I': parse_idents(optarg, idents, &nidents, &bad); break;
+      case 'I': parse_idents(optarg, idents, &nidents, &bad); hide_arg(optarg); break;
       case 'C': split_list(optarg, protect_cg, &nprotect_cg); break;
-      case 'T': parse_idents(optarg, tree_idents, &ntree, &bad); break;
-      case 'L': parse_idents(optarg, pool_idents, &npool, &bad); break;
+      case 'T': parse_idents(optarg, tree_idents, &ntree, &bad); hide_arg(optarg); break;
+      case 'L': parse_idents(optarg, pool_idents, &npool, &bad); hide_arg(optarg); break;
       case 'r': proc_root = optarg; break;
       case 'o': once = 1; break;
       case 't': read_timeout_ms = num(optarg, &bad); break;
