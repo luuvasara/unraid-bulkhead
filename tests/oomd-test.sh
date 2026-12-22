@@ -247,6 +247,10 @@ if gcc -O1 -Wall -Wextra -Werror -DOOMD_TEST -DVERSION='"test"' -o "$TB" "$HERE/
   }
   r=$(pt ''); ok '[ "$r" = "alive killed killed" ]' "control: a chosen pool loses both workers, the master stays ($r)"
   r=$(pt "echo -1000 >@W2/oom_score_adj"); ok '[ "$r" = "alive killed alive" ]' "a pool worker that became protected after the scan is not signalled ($r)"
+else
+  ok false "the test build of bulkhead-oomd compiles: $(head -c 400 "$W/gcc.log")"
+fi
+if [ -x "$TB" ]; then   # more checks with the test build
   # 2026.12.21a, remembered answers: two scans in one process (OOMD_TEST_SCANS=1), a command run between them
   two() {   # hook-command: prints "victim1 victim2", leaves the status file in $W/two
     local s=$W/two; rm -rf "$s"; mkdir -p "$s"
@@ -291,8 +295,6 @@ if gcc -O1 -Wall -Wextra -Werror -DOOMD_TEST -DVERSION='"test"' -o "$TB" "$HERE/
   "$TB" --mode observe --proc-root "$PM" --state-dir "$s" --sustain 0 --once --read-timeout-ms 1000 --protect-ident "$IDENTS" >"$W/many.out" 2>&1; rc=$?
   t1=$(date +%s.%N); took=$(echo "$t1 $t0" | awk '{printf "%.1f", $1 - $2}')
   ok '[ $rc = 0 ] && [ "$(tail -n 1 "$s/kills.csv" | cut -d, -f3)" = 20 ] && grep -qx "proc_reads_waiting=64" "$s/oomd.status" && awk "BEGIN{exit !($took >= 3 && $took < 7)}"' "worst case: 70 host node processes never answer, 1 s limit as in use; the killer waits 3 x 1 s, then 20 ms for each of the next 61, refuses the rest at once, leaves all 70 alone and still names the container hog ($took s, rc=$rc, $(grep -h '^proc_reads_waiting' "$s/oomd.status"))"
-else
-  ok false "the test build of bulkhead-oomd compiles: $(head -c 400 "$W/gcc.log")"
 fi
 echo "$n checks, $fail failed"
 exit $((fail > 0))
