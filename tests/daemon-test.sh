@@ -38,6 +38,14 @@ cfg 'OOM_MODE="off"'; php "$CLI" reload >/dev/null
 ok 'waitfor "[ -z \"\$(oomd_pids)\" ]"' 'OOM_MODE=off stops the killer'
 cfg 'OOM_MODE="observe"'; php "$CLI" reload >/dev/null
 ok 'waitfor "[ -n \"\$(oomd_pids)\" ]"' 'observe again starts it'
+# what the daemon really passes: apart from its own program and state directory, the killer shows no path at all
+# (Unraid's rc scripts look for daemons by path on every command line, PR #1); the settings give the control
+# shellcheck disable=SC2034  # read inside the ok() strings
+args=$(php -r '$docroot=getenv("BH_DOCROOT"); require "$docroot/plugins/unraid-bulkhead/include/bulkhead.php"; [$c]=bh_config(); echo implode(" ", bh_oomd_args($c));')
+ok '[[ $args == */usr/sbin/smbd* && $args == */usr/sbin/sshd* ]]' 'control: the daemon passes the paths of smbd and sshd to the killer'
+waitfor '[ -n "$(oomd_pids)" ] && ! tr "\0" " " <"/proc/$(oomd_pids)/cmdline" | grep -q /usr/sbin/'
+rest=$(tr '\0' '\n' <"/proc/$(oomd_pids)/cmdline" | grep / | grep -vx -e "$OOMD" -e "$R/var/lib/unraid-bulkhead" -e /machine)   # /machine: the cgroup of VMs
+ok '[ -z "$rest" ] && tr "\0" " " <"/proc/$(oomd_pids)/cmdline" | grep -q -- "--protect-ident"' "the running killer shows no other program's path (${rest:-none})"
 # Web GUI request limits through the daemon: off leaves no trace; switched on with no web server running it waits and
 # writes nothing (the apply path itself runs in unit.php, with stub programs)
 mkdir -p "$R/etc/nginx" "$R/etc/php-fpm.d"

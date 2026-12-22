@@ -1,5 +1,5 @@
-version: 2026.12.21j
+version: 2026.12.23b
 image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 compiler: gcc (Alpine 14.2.0) 14.2.0
 flags: -static -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong, strip
-sha256: 7140758130ed95d4ce172ea784c020a6070e681797ccb43e2ba2615209c82ea0
+sha256: 6d963ef3f71c7659346045a909d8bc6758a9dc4f4988a51f960874fb9ade411d

@@ -5,7 +5,7 @@ Markdown="false"
 ---
 <?php
 /* About: made by the build from the plugin kit. The installed version, the latest changes and the links. The changes come from
- * kit/changes.txt (the .plg's <CHANGES>) and are drawn by kit/about.js with textContent only. */
+ * kit/changes.txt (the .plg's <CHANGES>) and are drawn by kit/about.js as text and links, never as HTML. */
 $kit_slug = '@@NAME@@';
 $kit_root = ($docroot ?? '/usr/local/emhttp') . "/plugins/$kit_slug/kit";
 require_once "$kit_root/changes.php";

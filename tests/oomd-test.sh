@@ -205,6 +205,21 @@ ok '[ $((t1 - t0)) -le 3 ]' "reader: ends at end of input although one read is s
 "$B" --proc-reader --mode observe >/dev/null 2>&1; rc=$?
 ok '[ $rc = 2 ]' "--proc-reader with --mode is refused (rc=$rc)"
 ok 'cmp -s "$B" "$(dirname "$B")/bulkhead-procread"' 'bulkhead-procread is the same program as bulkhead-oomd'
+# the shipped program with every list option: Unraid's rc.samba and rc.sshd ask "pgrep -cf /usr/sbin/smbd" whether that
+# daemon runs, so none of the listed names may be seen on our command line (PR #1). pgrep looks at the one pid only.
+# shellcheck disable=SC2329  # called inside the ok() strings
+seen() { local pat=$1 pid=$2; pgrep -f -- "$pat" | grep -cx "$pid"; }
+LI='/usr/sbin/smbd|ppid=1;/usr/sbin/sshd;/usr/sbin/nginx|ppid=1'; LT='/bin/bash|1=/usr/local/sbin/mover'; LP='/usr/sbin/php-fpm|ppid=1'
+mkdir -p "$W/hstate"
+bash -c 'sleep 30; :' x --protect-ident "$LI" --protect-tree "$LT" --pool-ident "$LP" --protect postgres & ctl=$!   # the lists left in place
+"$B" --mode observe --proc-root "$P" --state-dir "$W/hstate" --protect-ident "$LI" --protect-tree "$LT" --pool-ident "$LP" --protect postgres,plexsrv >/dev/null 2>&1 & hp=$!
+for _ in $(seq 50); do [ -s "$W/hstate/oomd.status" ] && break; sleep 0.1; done
+for s in /usr/sbin/smbd /usr/sbin/sshd /usr/sbin/nginx /usr/local/sbin/mover /usr/sbin/php-fpm postgres; do
+  ok '[ "$(seen "$s" "$ctl")" = 1 ]' "control: a process with the lists on its command line is found by pgrep -f $s"
+  ok '[ "$(seen "$s" "$hp")" = 0 ]' "the running killer is not found by pgrep -f $s"
+done
+ok '[ "$(seen "$B" "$hp")" = 1 ] && [ "$(seen "--state-dir $W/hstate" "$hp")" = 1 ]' 'and it is still found by its own path and its state directory'
+kill "$hp"; pkill -P "$ctl" sleep; kill "$ctl"; wait "$hp" "$ctl" 2>/dev/null
 # enforce kill path (2026-12-16): the pid chosen by the scan is read again after pidfd_open, and a process that is no
 # longer the one chosen (other start time, so the pid ended and was reused, or another cgroup) is never signalled.
 # The source is built with -DOOMD_TEST, which only adds a command run between scan and kill and allows enforce with a

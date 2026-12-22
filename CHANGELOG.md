@@ -2,6 +2,11 @@
 
 Copied by the build from the <CHANGES> block of unraid-bulkhead.plg; edit the .plg, not this file.
 
+## 2026.12.23b
+- Fix: SMB shares could go down and stay down while Bulkhead's early OOM killer was running, and SSH could be hit the same way. Unraid's start scripts (/etc/rc.d/rc.samba and /etc/rc.d/rc.sshd) decide whether Samba or SSH runs by looking for its program path on any command line, and the killer had those paths on its own (its list of programs never to kill). So a stop reported "Failed" and a start "Already started" although nothing ran. The killer now clears these lists from its command line as soon as it has read them. Found and fixed by @Joly0 in https://github.com/luuvasara/unraid-bulkhead/pull/1, confirmed by @BilikoX. All versions before this one are affected.
+- After the update: if your shares are still unreachable, run `/etc/rc.d/rc.samba start` in a terminal once. The update itself does not start or stop Samba or SSH.
+- The list of names from "Never kill also" is cleared from the command line too. What is protected has not changed.
+- The change list on the About tab now has links: pull requests, issues and the GitHub profiles of the people who contributed.
 ## 2026.12.21j
 - New option on the Settings tab, off by default: Web GUI request limits. It makes the burst of a page reload smaller, the one behind "server reached max_children setting (50)" in the system log: a limit on how many requests a browser may run at once on one connection (nginx http2_max_concurrent_streams) and, if wanted, another number of PHP workers (php-fpm pm.max_children). Presets with their reasons (One browser, Household, Small server, Many clients, Remote over a slow link) or your own numbers: stream limit 8 to 128, PHP workers 20 to 200.
 - How it is applied: one marked line in /etc/nginx/nginx.conf and, only when the worker number differs from Unraid's, one value in /etc/php-fpm.d/www.conf. Each is tested first (nginx -t, php-fpm -t), a failed test or reload puts the file back as it was, and the reload goes through Unraid's own rc scripts. Both files live in RAM: Bulkhead applies the numbers again after a boot, and Off, stopping or removing the plugin takes its change out again. A change of the PHP worker number reloads php-fpm, and a web GUI request under way at that moment fails once.

@@ -1175,7 +1175,7 @@ int main(int argc, char **argv) {
         mode_set = 1;
         break;
       case 'd': state_dir = optarg; break;
-      case 'P': split_list(optarg, protect, &nprotect); break;
+      case 'P': split_list(optarg, protect, &nprotect); hide_arg(optarg); break;
       case 'I': parse_idents(optarg, idents, &nidents, &bad); hide_arg(optarg); break;
       case 'C': split_list(optarg, protect_cg, &nprotect_cg); break;
       case 'T': parse_idents(optarg, tree_idents, &ntree, &bad); hide_arg(optarg); break;
